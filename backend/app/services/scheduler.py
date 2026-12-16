@@ -116,6 +116,8 @@ def _add_evolution_job(scheduler) -> None:
 
 def _add_prediction_ops_jobs(scheduler) -> None:
     from app.core.config import settings
+    if settings.light_mode:
+        return
     from app.services.prediction_ops import (
         enqueue_scheduled_inference,
         enqueue_scheduled_training,
@@ -186,55 +188,71 @@ def start_scheduler():
         logger.info("认证邮件 outbox 调度器已启动")
         return scheduler
 
-    @job_health.tracked("refresh_quotes")
-    def _refresh_quotes() -> None:
-        market.refresh_quotes_job()
+    if settings.eod_mode:
+        @job_health.tracked("eod_sync")
+        def _eod_sync():
+            from app.services import ingest
+            from app.services.eod import sync
 
-    @job_health.tracked("refresh_indices")
-    def _refresh_indices() -> None:
-        market.refresh_indices_job()
+            result = sync(priority=ingest.watchlist_codes())
+            logger.info("盘后同步 %s", {k: v for k, v in result.items() if k != "missing"})
+            if result.get("missing") or result.get("universe") == "local":
+                raise RuntimeError(f"盘后同步覆盖不足，缺口 {len(result['missing'])}，清单 {result['universe']}")
 
-    scheduler.add_job(
-        _refresh_quotes,
-        "interval",
-        seconds=quote_secs,
-        id="refresh_quotes",
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=30,
-    )
-    scheduler.add_job(
-        _refresh_indices,
-        "interval",
-        seconds=index_secs,
-        id="refresh_indices",
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=30,
-    )
+        scheduler.add_job(
+            _eod_sync, "cron", hour="16,20", minute=30, id="eod_sync",
+            max_instances=1, coalesce=True, misfire_grace_time=1800,
+        )
+    else:
+        @job_health.tracked("refresh_quotes")
+        def _refresh_quotes() -> None:
+            market.refresh_quotes_job()
 
-    # 模拟交易：用最新快照价撮合挂单（限价单），cache-only 价源、开销小
-    @job_health.tracked("match_pending_orders")
-    def _match_pending_tracked() -> None:
-        from app.services import trading
+        @job_health.tracked("refresh_indices")
+        def _refresh_indices() -> None:
+            market.refresh_indices_job()
 
-        trading.try_match_pending()
+        scheduler.add_job(
+            _refresh_quotes,
+            "interval",
+            seconds=quote_secs,
+            id="refresh_quotes",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=30,
+        )
+        scheduler.add_job(
+            _refresh_indices,
+            "interval",
+            seconds=index_secs,
+            id="refresh_indices",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=30,
+        )
 
-    def _match_pending_job() -> None:
-        try:
-            _match_pending_tracked()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("挂单撮合失败（忽略）：%s", exc)
+        # 模拟交易：用最新快照价撮合挂单（限价单），cache-only 价源、开销小
+        @job_health.tracked("match_pending_orders")
+        def _match_pending_tracked() -> None:
+            from app.services import trading
 
-    scheduler.add_job(
-        _match_pending_job,
-        "interval",
-        seconds=max(index_secs, 15),
-        id="match_pending_orders",
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=30,
-    )
+            trading.try_match_pending()
+
+        def _match_pending_job() -> None:
+            try:
+                _match_pending_tracked()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("挂单撮合失败（忽略）：%s", exc)
+
+        scheduler.add_job(
+            _match_pending_job,
+            "interval",
+            seconds=max(index_secs, 15),
+            id="match_pending_orders",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=30,
+        )
 
     # 日终：收盘后撤销未成交 DAY 挂单并解冻 T+1（不依赖用户再次访问）
     @job_health.tracked("settle_day_orders")
@@ -263,11 +281,12 @@ def start_scheduler():
     # 收盘后落库近期龙虎榜（全市场按日期范围，非逐股）
     @job_health.tracked("ingest_dragon_tiger")
     def _ingest_dragon_tiger_tracked() -> None:
-        from datetime import date, timedelta
+        from datetime import timedelta
 
+        from app.core.tz import market_today
         from app.services import ingest
 
-        end = date.today()
+        end = market_today()
         start = end - timedelta(days=7)
         ingest.ingest_dragon_tiger(start.isoformat(), end.isoformat())
 
@@ -280,8 +299,8 @@ def start_scheduler():
     scheduler.add_job(
         _ingest_dragon_tiger_job,
         "cron",
-        hour=16,
-        minute=5,
+        hour=19 if settings.eod_mode else 16,
+        minute=30 if settings.eod_mode else 5,
         id="ingest_dragon_tiger",
         max_instances=1,
         coalesce=True,
@@ -293,22 +312,33 @@ def start_scheduler():
 
         @job_health.tracked("watchlist_eod_backfill")
         def _watchlist_eod_tracked() -> None:
-            from datetime import date, timedelta
+            from datetime import timedelta
 
+            from app.core.tz import market_today
             from app.services import ingest
 
             codes = ingest.watchlist_codes()
             if not codes:
                 logger.info("自选股 EOD 回填跳过：自选为空")
                 return
-            end = date.today()
+            end = market_today()
+            if settings.light_mode:
+                from app.services.eod import fill_recent
+
+                if not market._xshg_calendar().is_session(end.isoformat()):
+                    return
+                recent = fill_recent(codes, end)
             start = end - timedelta(days=max(settings.watchlist_eod_lookback_days, 1))
             ingest.backfill_codes(
                 codes,
                 start.isoformat(),
                 end.isoformat(),
                 include_dragon_tiger=False,
+                include_daily=not settings.eod_mode,
+                include_adjust=not settings.light_mode,
             )
+            if settings.light_mode and recent["failed"]:
+                raise RuntimeError(f"自选股日线未补齐 {len(recent['failed'])} 只")
 
         def _watchlist_eod_job() -> None:
             try:
@@ -319,8 +349,8 @@ def start_scheduler():
         scheduler.add_job(
             _watchlist_eod_job,
             "cron",
-            hour=settings.watchlist_eod_cron_hour,
-            minute=settings.watchlist_eod_cron_minute,
+            hour=19 if settings.eod_mode else settings.watchlist_eod_cron_hour,
+            minute=30 if settings.eod_mode else settings.watchlist_eod_cron_minute,
             id="watchlist_eod_backfill",
             max_instances=1,
             coalesce=True,
@@ -362,6 +392,13 @@ def start_scheduler():
                 coalesce=True,
                 misfire_grace_time=1800,
             )
+
+    if settings.light_mode:
+        from app.services.forward_review import run_daily
+
+        scheduler.add_job(job_health.tracked("forward_review")(run_daily),
+                          "cron", hour="21,23", minute=15, id="forward_review",
+                          max_instances=1, coalesce=True, misfire_grace_time=1800)
 
     if settings.enable_brief_scheduler:
         from app.services import brief

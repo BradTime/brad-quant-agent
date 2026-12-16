@@ -12,7 +12,7 @@ import logging
 import math
 import threading
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from functools import lru_cache
 
@@ -201,6 +201,7 @@ def _quote_to_stock(
         data_as_of=q.ts,
         cache_refreshed_at=cache_refreshed_at,
         event_time_reliable=q.event_time_reliable,
+        source="last_close" if settings.eod_mode else "realtime",
         now=now,
     )
     return {
@@ -233,7 +234,7 @@ _rt_executor = concurrent.futures.ThreadPoolExecutor(
 
 
 def _fetch_with_timeout(kind: str, fn, timeout: float, label: str):
-    if not settings.enable_realtime_fetch:
+    if settings.eod_mode or not settings.enable_realtime_fetch:
         logger.debug("实时抓取已关闭，跳过 %s", label)
         return None
     if timeout <= 0:
@@ -299,6 +300,8 @@ def _fetch_indices() -> list[QuoteDTO]:
 
 
 def _ensure_stocks() -> list[QuoteDTO]:
+    if settings.eod_mode:
+        return _local_quotes(False)
     quotes = quote_cache.cache.get_stocks()
     if not quotes:
         quotes = _fetch_quotes()
@@ -308,6 +311,8 @@ def _ensure_stocks() -> list[QuoteDTO]:
 
 
 def _ensure_indices() -> list[QuoteDTO]:
+    if settings.eod_mode:
+        return _local_quotes(True)
     idx = quote_cache.cache.get_indices()
     if not idx:
         idx = _fetch_indices()
@@ -320,7 +325,7 @@ def get_quotes(
     page: int = 1, page_size: int = 20, sort_by: str = "price", sort_order: str = "desc"
 ) -> dict:
     quotes = _ensure_stocks()
-    _, cache_refreshed_at = quote_cache.cache.get_stocks_snapshot()
+    cache_refreshed_at = None if settings.eod_mode else quote_cache.cache.get_stocks_snapshot()[1]
     key = _SORT_KEY.get(sort_by, "price")
     quotes = _sort_quotes(
         quotes,
@@ -341,6 +346,10 @@ def get_quotes(
 
 
 def get_quotes_by_codes(codes: list[str]) -> list[dict]:
+    if settings.eod_mode:
+        wanted = [c if "." in c else symbols.to_canonical(symbols.to_six(c)) for c in codes]
+        lookup = {q.code: q for q in _ensure_stocks()}
+        return [_quote_to_stock(lookup[c]) for c in wanted if c in lookup]
     _ensure_stocks()
     quotes_map = quotes_map_snapshot()
     out: list[dict] = []
@@ -361,7 +370,9 @@ def _last_close_quote(code: str) -> dict | None:
         rows = list(
             session.execute(
                 select(DailyBar)
-                .where(DailyBar.code == canonical)
+                .where(DailyBar.code == canonical, DailyBar.source != "ci_fixture")
+                .where(DailyBar.trade_date <= _closed_through() if settings.eod_mode else True)
+                .where(DailyBar.trade_date >= recent_sessions(_closed_through(), 5)[0] if settings.light_mode else True)
                 .order_by(DailyBar.trade_date.desc())
                 .limit(2)
             )
@@ -371,6 +382,10 @@ def _last_close_quote(code: str) -> dict | None:
         name_row = session.execute(
             select(Instrument.name).where(Instrument.code == canonical)
         ).scalar_one_or_none()
+    return _close_dict(canonical, name_row, rows)
+
+
+def _close_dict(canonical, name_row, rows):
     if not rows:
         return None
     last = rows[0]
@@ -438,6 +453,8 @@ def get_cached_or_last_quote(code: str) -> dict | None:
     """Cache-only realtime, else DB last-close. Never triggers a live network fetch —
     safe for lists/watchlist where blocking on a rate-limited source is unacceptable."""
     canonical = code if "." in code else symbols.to_canonical(symbols.to_six(code))
+    if settings.eod_mode:
+        return _last_close_quote(canonical)
     cached = quotes_map_snapshot().get(canonical)
     if cached is not None:
         return cached
@@ -487,7 +504,7 @@ def _index_to_overview(q: QuoteDTO, *, cache_refreshed_at: float | None = None) 
 
 def get_market_overview() -> list[dict]:
     quotes = _ensure_indices()
-    _, cache_refreshed_at = quote_cache.cache.get_indices_snapshot()
+    cache_refreshed_at = None if settings.eod_mode else quote_cache.cache.get_indices_snapshot()[1]
     return [
         _index_to_overview(q, cache_refreshed_at=cache_refreshed_at) for q in quotes
     ]
@@ -495,7 +512,9 @@ def get_market_overview() -> list[dict]:
 
 def indices_snapshot() -> list[dict]:
     """Cache-only（不触发实时拉取），可安全用于 WS 异步推送循环。"""
-    quotes, cache_refreshed_at = quote_cache.cache.get_indices_snapshot()
+    quotes, cache_refreshed_at = (
+        (_ensure_indices(), None) if settings.eod_mode else quote_cache.cache.get_indices_snapshot()
+    )
     return [
         _index_to_overview(q, cache_refreshed_at=cache_refreshed_at) for q in quotes
     ]
@@ -503,7 +522,9 @@ def indices_snapshot() -> list[dict]:
 
 def quotes_map_snapshot() -> dict[str, dict]:
     """Cache-only：{canonical_code: stock_quote_dict}。"""
-    quotes, cache_refreshed_at = quote_cache.cache.get_stocks_snapshot()
+    quotes, cache_refreshed_at = (
+        (_ensure_stocks(), None) if settings.eod_mode else quote_cache.cache.get_stocks_snapshot()
+    )
     return {
         q.code: _quote_to_stock(q, cache_refreshed_at=cache_refreshed_at)
         for q in quotes
@@ -512,7 +533,7 @@ def quotes_map_snapshot() -> dict[str, dict]:
 
 def get_indexes_as_stockquotes() -> list[dict]:
     quotes = _ensure_indices()
-    _, cache_refreshed_at = quote_cache.cache.get_indices_snapshot()
+    cache_refreshed_at = None if settings.eod_mode else quote_cache.cache.get_indices_snapshot()[1]
     return [
         _quote_to_stock(q, cache_refreshed_at=cache_refreshed_at) for q in quotes
     ]
@@ -634,13 +655,29 @@ def _collect_valid_kline_rows(
     }
 
 
+def recent_sessions(end: date, count: int) -> list[date]:
+    calendar = _xshg_calendar()
+    last = calendar.date_to_session(end.isoformat(), direction="previous")
+    pos = calendar.sessions.get_loc(last)
+    return [d.date() for d in calendar.sessions[max(0, pos+1-count):pos+1]]
+
+
+def daily_window(code: str) -> int:
+    from app.services import ingest
+
+    return 120 if code in ingest.watchlist_codes() else 5
+
+
 def get_kline(symbol: str, period: str = "day", count: int = 100) -> dict:
     canonical = symbol if "." in symbol else symbols.to_canonical(symbol)
     with SessionLocal() as session:
         if period == "day":
+            lower = recent_sessions(_closed_through(), daily_window(canonical))[0] if settings.light_mode else None
             stmt = (
                 select(DailyBar)
-                .where(DailyBar.code == canonical)
+                .where(DailyBar.code == canonical, DailyBar.source != "ci_fixture")
+                .where(DailyBar.trade_date <= _closed_through() if settings.eod_mode else True)
+                .where(DailyBar.trade_date >= lower if lower else True)
                 .order_by(DailyBar.trade_date.desc())
             )
             return _collect_valid_kline_rows(
@@ -714,6 +751,10 @@ def get_capital_flow(
     canonical = _canonical(code)
     with SessionLocal() as session:
         conditions = [CapitalFlowVintage.code == canonical]
+        if settings.light_mode and as_of is None:
+            dates = recent_sessions(_closed_through(), 20)
+            conditions.append(CapitalFlowVintage.trade_date.between(dates[0], dates[-1]))
+            limit = min(limit, 20)
         if as_of is not None:
             conditions.append(
                 CapitalFlowVintage.available_at <= _as_utc(as_of)
@@ -796,6 +837,9 @@ def get_financials(
     canonical = _canonical(code)
     with SessionLocal() as session:
         filters = [FinancialSummary.code == canonical]
+        if settings.light_mode and as_of is None:
+            limit = min(limit, 8)
+            filters.append(FinancialSummary.available_at <= _now())
         if as_of is not None:
             filters.append(FinancialSummary.available_at <= _as_utc(as_of))
         ranked = (
@@ -905,6 +949,10 @@ def get_news(code: str, limit: int = 20) -> dict:
         stmt = (
             select(NewsItem)
             .where(NewsItem.code == canonical)
+            .where(NewsItem.published_at.between(
+                _as_shanghai(_now()).replace(tzinfo=None) - timedelta(days=30),
+                _as_shanghai(_now()).replace(tzinfo=None),
+            ) if settings.light_mode else True)
             .order_by(NewsItem.published_at.desc().nullslast())
             .limit(limit)
         )
@@ -1035,7 +1083,7 @@ def screen_stocks(
     )
     total = len(matched)
     items = [quote for quote, _ in matched[: max(1, min(limit, 200))]]
-    _, cache_refreshed_at = quote_cache.cache.get_stocks_snapshot()
+    cache_refreshed_at = None if settings.eod_mode else quote_cache.cache.get_stocks_snapshot()[1]
     return {
         "stocks": [
             _quote_to_stock(q, cache_refreshed_at=cache_refreshed_at) for q in items
@@ -1051,14 +1099,24 @@ def refresh_stock(code: str, daily_days: int = 400) -> dict:
     from app.services import ingest
 
     canonical = _canonical(code)
-    end = date.today()
+    end = _closed_through() if settings.light_mode else date.today()
     start = end - timedelta(days=daily_days)
+    if settings.light_mode:
+        from app.services.eod import fill_recent
+
+        window = daily_window(canonical)
+        start = recent_sessions(end, window)[0]
+        recent = fill_recent([canonical], end, window)
     stats = ingest.backfill_codes(
         [canonical],
         start.isoformat(),
         end.isoformat(),
-        include_dragon_tiger=True,
+        include_dragon_tiger=not settings.light_mode,
+        **({"include_daily": False, "include_adjust": False} if settings.light_mode else {}),
     )
+    if settings.light_mode:
+        stats["daily"] = recent["inserted"]
+        stats["errors"] += len(recent["failed"])
     run = (stats.get("runs") or [{}])[0]
     return {
         "code": canonical,
@@ -1077,6 +1135,9 @@ def refresh_stock(code: str, daily_days: int = 400) -> dict:
 
 def quote_freshness_ms() -> int:
     """缓存快照的更新时间（ms）；0 表示尚无数据。"""
+    if settings.eod_mode:
+        quotes = _ensure_stocks()
+        return int(quotes[0].ts.timestamp() * 1000) if quotes else 0
     ts = quote_cache.cache.status().get("stocks_ts") or 0.0
     return int(ts * 1000)
 
@@ -1089,6 +1150,7 @@ def freshness_snapshot() -> dict:
     quotes_ts = quote_freshness_ms()
     now_ms = int(time.time() * 1000)
     interesting = {
+        "eod_sync",
         "refresh_quotes",
         "refresh_indices",
         "ingest_dragon_tiger",
@@ -1146,3 +1208,66 @@ def refresh_indices_job() -> None:
         quote_cache.cache.set_indices(quotes)
     else:
         logger.debug("指数刷新为空，保留上次缓存")
+
+
+def _closed_through() -> date:
+    from datetime import timedelta
+
+    now = _as_shanghai(_now())
+    return now.date() - timedelta(days=int(now.hour < 15))
+
+
+@lru_cache(maxsize=2)
+def _read_closes(indices: bool, cutoff: date, minute: int) -> list[QuoteDTO]:
+    """One session per board. A missing ticker must not borrow yesterday's price."""
+    from sqlalchemy.orm import aliased
+
+    prior = aliased(DailyBar)
+    lower = recent_sessions(cutoff, 5)[0] if settings.light_mode else None
+    previous = (
+        select(prior.close)
+        .where(prior.code == DailyBar.code, prior.trade_date < DailyBar.trade_date)
+        .where(prior.source != "ci_fixture")
+        .where(prior.trade_date >= lower if lower else True)
+        .order_by(prior.trade_date.desc())
+        .limit(1)
+        .correlate(DailyBar)
+        .scalar_subquery()
+    )
+    scope = (
+        DailyBar.code.in_(settings.index_code_list)
+        if indices else Instrument.security_type == "stock"
+    )
+    latest = (
+        select(func.max(DailyBar.trade_date))
+        .outerjoin(Instrument, Instrument.code == DailyBar.code)
+        .where(scope, DailyBar.source != "ci_fixture", DailyBar.trade_date <= cutoff)
+        .where(DailyBar.trade_date >= lower if lower else True)
+        .correlate(None)
+        .scalar_subquery()
+    )
+    stmt = (
+        select(DailyBar, Instrument.name, previous)
+        .outerjoin(Instrument, Instrument.code == DailyBar.code)
+        .where(scope, DailyBar.source != "ci_fixture", DailyBar.trade_date == latest)
+        .order_by(DailyBar.code)
+    )
+    result = []
+    with SessionLocal() as session:
+        for bar, name, prev in session.execute(stmt):
+            rows = [bar] if prev is None else [bar, DailyBar(close=prev)]
+            item = _close_dict(bar.code, name, rows)
+            if item:
+                result.append(QuoteDTO(
+                    code=bar.code, name=item["name"], price=item["price"],
+                    change=item["change"], change_percent=item["changePercent"],
+                    high=item["high"], low=item["low"], open=item["open"],
+                    prev_close=item["yesterdayClose"], volume=item["volume"],
+                    amount=item["amount"],
+                    ts=datetime.combine(bar.trade_date, dt_time(15), tzinfo=MARKET_TZ),
+                ))
+    return result
+
+
+def _local_quotes(indices: bool) -> list[QuoteDTO]:
+    return _read_closes(indices, _closed_through(), int(time.monotonic() // 60))

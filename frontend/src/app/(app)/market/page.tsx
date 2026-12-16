@@ -39,6 +39,11 @@ export default function MarketPage() {
   const [page, setPage] = useState(1);
   const pageSize = 20;
   const [sortBy, setSortBy] = useState<'price' | 'changePercent' | 'volume'>('changePercent');
+  const { data: review } = useQuery({
+    queryKey: ['market', 'forward-review'],
+    queryFn: () => marketApi.getForwardReview(),
+    refetchInterval: 300000,
+  });
   const freshnessNow = useFreshnessClock();
   const { status: wsStatus, data: wsData, receivedAt: wsReceivedAt } =
     useMarketSocket(['market.indices']);
@@ -157,6 +162,33 @@ export default function MarketPage() {
 
         <SearchBox />
 
+        {review?.enabled && (
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">盘后观察与次日复盘</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              {review.latest ? (
+                <p>{review.latest.signalDate} 筛选 · {review.latest.targetDate} 验证 · 已验证 {review.settled} 期 · 待验证 {review.pending} 期</p>
+              ) : (
+                <p className="text-muted-foreground">暂无名单。收盘后需至少 90% 的在市股票有连续五个交易日的有效行情。</p>
+              )}
+              {(['rule', 'ai'] as const).map((kind) => {
+                const metrics = review[kind];
+                const pct = (v: number | null) => v == null ? '—' : (v * 100).toFixed(2) + '%';
+                return (
+                  <div key={kind} className="border-t pt-2">
+                    <span className="font-medium">{kind === 'rule' ? '规则选股' : 'AI 评议'}</span>
+                    <span className="ml-3">{review.latest?.[kind].join(' · ') || (kind === 'ai' && !review.aiEnabled ? '未开启自动调用' : '暂无入选标的')}</span>
+                    {metrics.samples > 0 && <p className="mt-1 text-muted-foreground">样本 {metrics.samples} · 正收益比例 {pct(metrics.hitRate)} · 累计毛收益 {pct(metrics.grossReturn)} · 最大回撤 {pct(metrics.maxDrawdown)}</p>}
+                  </div>
+                );
+              })}
+              <p className="text-xs text-muted-foreground">按次日开盘至收盘等权统计，未计费用及滑点。数据缺失或一字板时整期暂不计入。</p>
+            </CardContent>
+          </Card>
+        )}
+
         <div className="grid gap-5 lg:grid-cols-3">
           {/* 自选股 */}
           <div className="lg:col-span-1">
@@ -199,13 +231,13 @@ export default function MarketPage() {
                     <div className="flex items-center gap-2">
                       {quoteSummary ? (
                         <SourceNote
-                          source="东方财富·快照"
+                          source={quoteSummary.staleReason === 'last_close' ? '本地日线·盘后' : '东方财富·快照'}
                           asOf={quoteSummary.asOf}
                           staleReason={quoteSummary.staleReason}
                           executable={quoteSummary.executable}
                         />
                       ) : (
-                        <SourceNote source="东方财富·快照" freshness="不可用" limited />
+                        <SourceNote source="行情" freshness="不可用" limited />
                       )}
                       <select
                         value={sortBy}

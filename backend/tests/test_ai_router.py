@@ -176,6 +176,60 @@ def test_multi_tool_evidence_keeps_each_numeric_source():
     assert "主力净额 1.20 亿元" in summary
 
 
+def test_named_index_snapshot_preserves_units_time_and_missing_data():
+    result = [
+        {
+            "name": "get_market_overview",
+            "result": {
+                "indices": [
+                    {"index": "000001.SH", "name": "上证指数", "value": 3100},
+                    {
+                        "index": "399001.SZ",
+                        "name": "深证成指",
+                        "value": 10500,
+                        "changePercent": 0,
+                        "asOf": 1758092400000,
+                        "stale": True,
+                    },
+                ]
+            },
+        }
+    ]
+    question = "今天深证成指和创业板指表现如何？"
+
+    answer = deterministic_tool_answer(result, user_text=question)
+
+    assert "深证成指：点位 10500 点，涨跌幅 0%" in answer
+    assert "上海时间 2025-09-17 15:00" in answer
+    assert "快照已过期" in answer
+    assert "创业板指：暂时无法获取行情快照" in answer
+    assert "上证指数" not in answer
+    assert "不构成投资建议" in answer
+    assert deterministic_tool_answer(result, user_text="上个月深证成指表现如何？") is None
+    assert deterministic_tool_answer(result, user_text="深证成指表现如何？为什么下跌？") is None
+
+
+def test_named_index_snapshot_distinguishes_unavailable_time_from_market_close():
+    result = [
+        {
+            "name": "get_market_overview",
+            "result": {
+                "indices": [
+                    {"index": "399001.SZ", "value": 10500, "changePercent": None, "timestamp": 0},
+                    {"code": "399006.SZ", "value": None, "changePercent": -0.3, "staleReason": "market_closed"},
+                ]
+            },
+        }
+    ]
+
+    answer = deterministic_tool_answer(result, user_text="深证成指和创业板指表现如何？")
+
+    assert "深证成指：点位 10500 点，涨跌幅暂无数据" in answer
+    assert "创业板指：点位暂无数据，涨跌幅 -0.3%" in answer
+    assert "数据时点未知" in answer
+    assert "快照已过期" not in answer
+
+
 def test_operation_requests_and_multi_symbol_singleton_tools_fall_back():
     result = [
         {

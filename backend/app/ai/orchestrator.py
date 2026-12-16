@@ -37,8 +37,10 @@ _ROUTER_POLICY = (
     "上下文足够时调用 respond_without_tools。"
 )
 _FINAL_ANSWER_POLICY = (
-    "仅基于已返回的工具结果回答；明确区分缺数据、工具失败与零值，"
-    "不得补造数值、来源或时点。"
+    "现在生成面向用户的最终回答。涉及具体行情或财务数值时只引用已返回的工具结果，"
+    "注明对应字段、单位和可用时点。数据只覆盖部分期间时，请说明已有数据和缺失范围，"
+    "明确区分缺数据、工具失败与零值，不得补造数值、来源或时点。"
+    "回答末尾另起一行写明：本回答仅供参考，不构成投资建议。"
 )
 _ROUTER_TOOLS = [
     *TOOLS,
@@ -64,6 +66,13 @@ class ChatRunTrace:
 
 def _build_messages(user_messages: list[dict]) -> list[dict]:
     return [{"role": "system", "content": SYSTEM_PROMPT}, *user_messages]
+
+
+def _append_final_answer_policy(messages: list[dict], evidence: str) -> None:
+    content = _FINAL_ANSWER_POLICY
+    if evidence:
+        content += f"\n字段化工具证据：{evidence}"
+    messages.append({"role": "system", "content": content})
 
 
 def _yield_safe_chunks(text: str) -> Iterator[str]:
@@ -333,14 +342,7 @@ def run_chat_collect(
             "toolResults": tool_results,
             "usage": usage,
         }
-    evidence = deterministic_evidence_summary(tool_results)
-    if evidence:
-        messages.append(
-            {
-                "role": "system",
-                "content": f"{_FINAL_ANSWER_POLICY}\n字段化工具证据：{evidence}",
-            }
-        )
+    _append_final_answer_policy(messages, deterministic_evidence_summary(tool_results))
     completion = client.chat.completions.create(
         model=settings.deepseek_model,
         messages=messages,
@@ -399,14 +401,7 @@ def run_chat_stream(
     if deterministic_answer is not None:
         yield from _yield_safe_chunks(deterministic_answer)
         return
-    evidence = deterministic_evidence_summary(tool_results)
-    if evidence:
-        messages.append(
-            {
-                "role": "system",
-                "content": f"{_FINAL_ANSWER_POLICY}\n字段化工具证据：{evidence}",
-            }
-        )
+    _append_final_answer_policy(messages, deterministic_evidence_summary(tool_results))
     final_stream = client.chat.completions.create(
         model=settings.deepseek_model,
         messages=messages,

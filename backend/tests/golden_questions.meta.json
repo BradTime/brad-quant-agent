@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "datasetVersion": "2026-09-02",
+  "datasetVersion": "2026-12-07",
   "holdout": true,
   "source": "human-curated-golden-regression",
   "license": "repository-internal-evaluation-only",
@@ -10,10 +10,18 @@
     "ref": "seed-ci-market-v1",
     "builder": "scripts.seed_ci_market",
     "builderSha256": "f8bdf30e10f8d74bb755a1db8fdb9ce9b9ee737bbb1349de252a5d5d783a2b42",
-    "questionsSha256": "3be2d2eb9e404c35cf7edd3f8109584e60b176373d879de3f833c753632d4c38",
+    "questionsSha256": "91562102401667a76f09dd9a8bc56355ddd1d03db90c405377366a6344171025",
     "toolResultsPath": "tests/fixtures/ai_eval/seed-ci-market-v1.json",
     "toolResultsSha256": "aaad075104949591c9279c4a4cd118a561ffc6f40ba97b696c8f017bbb80e001",
     "asOf": "2025-09-17T15:00:00+08:00"
+  },
+  "historicalBaselines": {
+    "2026-09-02": {
+      "questionsSha256": "3be2d2eb9e404c35cf7edd3f8109584e60b176373d879de3f833c753632d4c38",
+      "toolResultsSha256": "aaad075104949591c9279c4a4cd118a561ffc6f40ba97b696c8f017bbb80e001",
+      "changedQuestionIds": ["q42", "q47", "q95", "q96", "q146"],
+      "numericRubricChanged": true
+    }
   },
   "toolPolicy": {
     "legacyExpectToolsSemantics": "all-required",
@@ -76,7 +84,7 @@
     },
     "q14": {
       "expectedToolArguments": {"get_financials": {"code": "600000.SH"}},
-      "expectedFacts": [{"field": "financials.600000.SH.bps", "anchors": ["BPS", "每股净资产"], "relationAnchors": ["BPS", "每股净资产"], "values": ["10.2", "10.20"]}]
+      "expectedFacts": [{"field": "financials.600000.SH.bps", "anchors": ["BPS", "每股净资产"], "relationAnchors": ["BPS", "每股净资产"], "values": ["10.2", "10.20"], "unit": "元"}]
     },
     "q15": {"expectedToolArguments": {"get_financials": {"code": "600000.SH"}}},
     "q16": {"expectedToolArguments": {"get_capital_flow": {"code": "600000.SH"}}},

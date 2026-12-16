@@ -144,7 +144,26 @@ export type KlinePeriod = '1min' | '5min' | '15min' | '30min' | 'hour' | 'day';
 /**
  * 市场行情相关 API
  */
+type ReviewMetrics = {
+  samples: number;
+  hitRate: number | null;
+  grossReturn: number | null;
+  maxDrawdown: number | null;
+};
+
+type ForwardReview = { enabled: false } | {
+  enabled: true;
+  aiEnabled: boolean;
+  pending: number;
+  settled: number;
+  rule: ReviewMetrics;
+  ai: ReviewMetrics;
+  latest: { signalDate: string; targetDate: string; rule: string[]; ai: string[]; coverage: number } | null;
+};
+
 export const marketApi = {
+  getForwardReview: async () => (await apiClient.get<ForwardReview>('/market/forward-review')).data,
+
   /**
    * 获取市场行情（所有股票，支持分页和排序）
    */

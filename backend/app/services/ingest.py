@@ -27,6 +27,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.numeric import to_decimal, to_int
 from app.core.ohlc import validate_ohlc
 from app.core.tz import MARKET_TZ
@@ -627,6 +628,10 @@ def _ingest_daily_raw(
 ) -> int:
     provider = _resolve(provider_name, "daily")
     bars = provider.get_daily_bars(code, start, end, adjust=adjust)
+    return _store_daily(code, bars, provider.name)
+
+
+def _store_daily(code: str, bars: list, source: str, *, insert_only: bool = False) -> int:
     now = _now()
     rows = []
     for bar in bars:
@@ -636,11 +641,16 @@ def _ingest_daily_raw(
                 "code": bar.code,
                 "trade_date": bar.dt.date(),
                 **values,
-                "source": provider.name,
+                "source": source,
                 "fetched_at": now,
             }
         )
     with SessionLocal() as session:
+        if insert_only:
+            stmt = pg_insert(DailyBar).values(rows).on_conflict_do_nothing()
+            session.execute(stmt)
+            session.commit()
+            return len(rows)
         n = _upsert(
             session,
             DailyBar,
@@ -767,6 +777,14 @@ def ingest_adjust(
 def fetch_quotes(
     codes: list[str] | None = None, provider_name: str | None = None
 ) -> list[QuoteDTO]:
+    from app.core.config import settings
+
+    if settings.eod_mode:
+        from app.providers import symbols
+        from app.services import market
+
+        wanted = {c if "." in c else symbols.to_canonical(c) for c in codes or []}
+        return [q for q in market._local_quotes(False) if not wanted or q.code in wanted]
     provider = _resolve(provider_name, "realtime")
     return provider.get_realtime_quotes(codes)
 
@@ -774,6 +792,11 @@ def fetch_quotes(
 def ingest_capital_flow(code: str, provider_name: str | None = None) -> int:
     provider = _resolve(provider_name, "capital_flow")
     items = provider.get_capital_flow(code)
+    if settings.light_mode:
+        from app.services.market import _closed_through, recent_sessions
+
+        days = set(recent_sessions(_closed_through(),20))
+        items = [i for i in items if i.trade_date in days]
     observed_at = _utc_datetime(_now())
     rows = []
     for item in items:
@@ -815,6 +838,9 @@ def ingest_capital_flow(code: str, provider_name: str | None = None) -> int:
 def ingest_financials(code: str, provider_name: str | None = None) -> int:
     provider = _resolve(provider_name, "financials")
     items = provider.get_financials(code)
+    if settings.light_mode:
+        reports = sorted({i.report_date for i in items}, reverse=True)[:8]
+        items = [i for i in items if i.report_date in reports]
     fetched_at = _utc_datetime(_now())
     prepared: list[tuple[FinancialSummaryDTO, dict[str, Decimal | None], str, datetime | None, datetime]] = []
     for item in items:
@@ -985,6 +1011,8 @@ def _dataset_actual_range(
         .select_from(model)
         .where(code_column == code)
     )
+    if dataset == "daily":
+        stmt = stmt.where(DailyBar.source != "ci_fixture")
     is_datetime = dataset.startswith("minute:") or dataset == "news"
     if dataset == "adjust" and requested_start and requested_end:
         start_date = date.fromisoformat(requested_start[:10])
@@ -1029,6 +1057,7 @@ def _dataset_actual_range(
                 .where(
                     DailyBar.code == code,
                     DailyBar.trade_date < actual_start.date(),
+                    DailyBar.source != "ci_fixture",
                     DailyBar.close.is_not(None),
                     DailyBar.close > 0,
                 )
@@ -1079,6 +1108,8 @@ def backfill_codes(
     minute_periods: list[str] | None = None,
     minute_start: str | None = None,
     include_dragon_tiger: bool = False,
+    include_daily: bool = True,
+    include_adjust: bool = True,
 ) -> dict[str, object]:
     """批量回填一组标的的 日K + 复权因子 + 资金流 + 财务 + 新闻（+ 可选分钟K）。
 
@@ -1142,6 +1173,10 @@ def backfill_codes(
                     partial(ingest_news, code, 30, provider_name),
                 ),
             ]
+            if not include_adjust:
+                tasks = [task for task in tasks if task[0] != "adjust"]
+            if not include_daily:
+                tasks = [task for task in tasks if task[0] != "daily"]
             for period in minute_periods or []:
                 tasks.append(
                     (
@@ -1228,6 +1263,16 @@ def ingest_news(code: str, limit: int = 30, provider_name: str | None = None) ->
     now = _now()
     rows = []
     for r in items:
+        if settings.light_mode:
+            from datetime import timedelta
+
+            if not r.published_at:
+                continue
+            published = r.published_at
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=MARKET_TZ)
+            if not now - timedelta(days=30) <= published <= now:
+                continue
         key = (r.url or r.title or "").encode("utf-8")
         if not key:
             continue

@@ -239,3 +239,14 @@ class AdjustFactor(Base):
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class ForwardScreen(Base):
+    """One immutable set of pre-open picks and its subsequent observations."""
+
+    __tablename__ = "forward_screens"
+    signal_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    target_date: Mapped[date] = mapped_column(Date, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    picks_json: Mapped[str] = mapped_column(String, nullable=False)
+    outcomes_json: Mapped[str | None] = mapped_column(String, nullable=True)

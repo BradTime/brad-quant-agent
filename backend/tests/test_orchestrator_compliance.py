@@ -159,6 +159,9 @@ def test_chat_uses_separate_no_tool_stream_for_final_answer(monkeypatch):
                     )
                 ]
             )
+        final_instruction = kwargs["messages"][-1]
+        assert final_instruction["role"] == "system"
+        assert "不构成投资建议" in final_instruction["content"]
         return iter([_chunk("客观最终答案")])
 
     client = SimpleNamespace(
@@ -172,6 +175,41 @@ def test_chat_uses_separate_no_tool_stream_for_final_answer(monkeypatch):
 
     assert calls == 2
     assert "客观最终答案" in text
+
+
+def test_collect_requests_raw_disclaimer_without_repairing_model_answer(monkeypatch):
+    def create(**kwargs):
+        final_instruction = kwargs["messages"][-1]
+        assert final_instruction["role"] == "system"
+        assert "不构成投资建议" in final_instruction["content"]
+        assert "字段化工具证据：主力净额 1.20 亿元" in final_instruction["content"]
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="模型正文"))]
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    monkeypatch.setattr(orchestrator, "get_client", lambda: client)
+    monkeypatch.setattr(
+        orchestrator,
+        "_route_tools",
+        lambda *args, **kwargs: (
+            ["get_capital_flow"],
+            [{
+                "name": "get_capital_flow",
+                "result": {"capitalFlow": [{"mainNet": 120_000_000}]},
+            }],
+            False,
+            {"promptTokens": 0, "completionTokens": 0},
+        ),
+    )
+
+    result = orchestrator.run_chat_collect(
+        [{"role": "user", "content": "分析"}], enforce=False
+    )
+
+    assert result["answer"] == "模型正文"
 
 
 def test_collect_ignores_intermediate_text_from_tool_rounds(monkeypatch):

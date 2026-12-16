@@ -54,6 +54,7 @@ def trading_calendar(start: str, end: str) -> list[date]:
         stmt = (
             select(distinct(DailyBar.trade_date))
             .where(DailyBar.trade_date >= start, DailyBar.trade_date <= end)
+            .where(DailyBar.source != "ci_fixture")
             .order_by(DailyBar.trade_date)
         )
         return [d for (d,) in session.execute(stmt).all()]
@@ -247,6 +248,7 @@ def _dataset_fetched_bounds(
     if dataset == "daily":
         stmt = select(func.min(DailyBar.fetched_at), func.max(DailyBar.fetched_at)).where(
             DailyBar.code == code,
+            DailyBar.source != "ci_fixture",
             DailyBar.trade_date >= start,
             DailyBar.trade_date <= end,
         )
@@ -353,6 +355,7 @@ def _previous_close_row(
         select(DailyBar)
         .where(
             DailyBar.code == code,
+            DailyBar.source != "ci_fixture",
             DailyBar.trade_date < before,
             DailyBar.close.is_not(None),
             DailyBar.close > 0,
@@ -734,6 +737,7 @@ def _load_hfq_bars_in_session(
         session.execute(
             select(DailyBar)
             .where(DailyBar.code == code, DailyBar.trade_date >= start, DailyBar.trade_date <= end)
+            .where(DailyBar.source != "ci_fixture")
             .order_by(DailyBar.trade_date)
         ).scalars().all()
     )

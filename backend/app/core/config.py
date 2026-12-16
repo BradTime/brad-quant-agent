@@ -148,6 +148,9 @@ class Settings(BaseSettings):
     # 免费实时源限流/卡顿时的硬超时（秒）：超时即降级为空，避免请求/任务无限挂起。
     realtime_fetch_timeout_seconds: int = 20
     # CI / 离线环境可关闭所有按需实时抓取，仅读缓存与落库数据。
+    light_mode: bool = False
+    light_ai_enabled: bool = False
+    eod_mode: bool = False
     enable_realtime_fetch: bool = True
 
     # 盘前早报（Phase 2）：每日定时生成全局早报
@@ -303,6 +306,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _enforce_production_security(self) -> "Settings":
+        if self.light_mode:
+            self.eod_mode = True
+            self.enable_realtime_fetch = False
+            self.enable_evolution_scheduler = False
+            self.prediction_ops_enabled = False
+            self.llmquant_enabled = False
         role = self.process_role.strip().lower()
         if role not in {"all", "api", "worker"}:
             raise ValueError("PROCESS_ROLE 仅允许 all/api/worker")

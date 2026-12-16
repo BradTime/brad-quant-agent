@@ -85,15 +85,19 @@ class BaoStockProvider(DataProvider):
     ) -> list[BarDTO]:
         flag = {"none": "3", "qfq": "2", "hfq": "1"}.get(adjust, "3")
         with _bs_session() as bs:
-            rs = bs.query_history_k_data_plus(
-                symbols.to_baostock(code),
-                "date,open,high,low,close,volume,amount",
-                start_date=start,
-                end_date=end,
-                frequency="d",
-                adjustflag=flag,
-            )
-            rows = _collect(rs)
+            return self.session_daily_bars(bs, code, start, end, flag)
+
+    @staticmethod
+    def session_daily_bars(bs, code: str, start: str, end: str, flag: str = "3") -> list[BarDTO]:
+        rs = bs.query_history_k_data_plus(
+            symbols.to_baostock(code),
+            "date,open,high,low,close,volume,amount",
+            start_date=start,
+            end_date=end,
+            frequency="d",
+            adjustflag=flag,
+        )
+        rows = _collect(rs)
         bars: list[BarDTO] = []
         for d, o, h, low_, c, v, a in (r[:7] for r in rows if len(r) >= 7):
             dt = parse_datetime(d)

@@ -26,6 +26,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("migrate", help="运行 Alembic 迁移到 head（推荐）")
     sub.add_parser("init-db", help="仅开发兼容：用 create_all 创建当前表")
 
+    review = sub.add_parser("forward-review", help="查看轻量选股与次日复盘")
+    review.add_argument("--run", action="store_true", help="结算到期样本并尝试记录今天的名单")
+
+    p_eod = sub.add_parser("eod-sync", help="盘后补齐指定交易日日线，默认上海今天")
+    p_eod.add_argument("--date")
+    p_eod.add_argument("--check-only", action="store_true")
+    p_eod.add_argument("--sample", type=int, help="只读检查时抽样股票数，另检查配置的指数")
+
     p_inst = sub.add_parser("ingest-instruments", help="拉取并落库标的列表")
     p_inst.add_argument("--provider", default=None)
 
@@ -424,6 +432,27 @@ def main(argv: list[str] | None = None) -> int:
 
     from app.services import ingest
 
+    if args.cmd == "forward-review":
+        import json
+
+        from app.core.config import settings
+        from app.services import forward_review
+
+        if args.run and not settings.light_mode:
+            parser.error("请先启用 LIGHT_MODE")
+        result = forward_review.run_daily() if args.run else None
+        print(json.dumps({"run": result, **forward_review.report()}, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "eod-sync":
+        import json
+        from datetime import date
+
+        from app.services.eod import sync
+
+        result = sync(date.fromisoformat(args.date) if args.date else None,
+                      check_only=args.check_only, sample=args.sample)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(bool(result.get("missing")) or result.get("universe") == "local")
     if args.cmd == "ingest-instruments":
         n = ingest.ingest_instruments(args.provider)
         print(f"✅ 标的落库 {n} 条")

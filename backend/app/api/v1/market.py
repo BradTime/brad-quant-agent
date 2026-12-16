@@ -134,3 +134,13 @@ def refresh(code: str, user: User = Depends(get_current_user)) -> dict:
         )
     result = market.refresh_stock(canonical)
     return success(result)
+
+
+@router.get("/forward-review")
+def forward_review(_user: User = Depends(get_current_user)) -> dict:
+    from app.core.config import settings
+    from app.services import forward_review as review
+
+    if not settings.light_mode:
+        return success({"enabled": False})
+    return success({"enabled": True, "aiEnabled": settings.light_ai_enabled, **review.report()})

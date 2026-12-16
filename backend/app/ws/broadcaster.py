@@ -16,6 +16,7 @@ import time
 
 from fastapi import WebSocket
 
+from app.core.config import settings
 from app.services import market
 from app.ws.manager import manager
 from app.ws.topics import TOPIC_INDICES, normalize_topic
@@ -55,7 +56,7 @@ async def push_to(ws: WebSocket, topics: list[str]) -> None:
     ts = _now_ms()
     for raw in topics:
         topic = normalize_topic(raw) or raw
-        payload = _payload_for(topic, cache)
+        payload = await asyncio.to_thread(_payload_for, topic, cache) if settings.eod_mode else _payload_for(topic, cache)
         if payload is not None:
             await _send(ws, topic, payload, ts)
 
@@ -71,7 +72,10 @@ async def _broadcast_tick() -> None:
     all_topics: set[str] = set()
     for _, topics in conns:
         all_topics.update(topics)
-    payloads = {topic: _payload_for(topic, cache) for topic in all_topics}
+    def build_payloads():
+        return {topic: _payload_for(topic, cache) for topic in all_topics}
+
+    payloads = await asyncio.to_thread(build_payloads) if settings.eod_mode else build_payloads()
 
     async def _push_one(ws: WebSocket, topics: set[str]) -> None:
         for topic in topics:
@@ -86,9 +90,7 @@ async def _broadcast_tick() -> None:
 
 
 async def push_loop() -> None:
-    from app.core.config import settings
-
-    interval = max(settings.ws_push_seconds, 1)
+    interval = max(settings.ws_push_seconds, 60 if settings.eod_mode else 1)
     logger.info("WS 推送循环已启动，每 %ss 广播一次", interval)
     while True:
         await asyncio.sleep(interval)

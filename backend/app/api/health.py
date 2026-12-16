@@ -53,6 +53,7 @@ def ready() -> dict:
         "schedulerEnabled": settings.enable_scheduler,
         "jobs": job_health.snapshot(),
         "quoteCache": cache_status,
+        "marketMode": "eod" if settings.eod_mode else "realtime",
     }
 
     reasons: list[str] = []
@@ -81,7 +82,7 @@ def ready() -> dict:
             if not scheduler_running():
                 reasons.append("scheduler_not_running")
         ok, job_reasons = job_health.is_healthy(
-            required_jobs=["refresh_quotes", "refresh_indices"],
+            required_jobs=["eod_sync"] if settings.eod_mode else ["refresh_quotes", "refresh_indices"],
             max_consecutive_failures=5,
         )
         if not ok:
@@ -117,7 +118,7 @@ def ready() -> dict:
             if not lease_alive:
                 reasons.append("scheduler_leadership_missing")
 
-    if settings.enable_scheduler and role in {"all", "api"}:
+    if settings.enable_scheduler and not settings.eod_mode and role in {"all", "api"}:
         # During startup the elected worker needs time to populate the snapshot.
         now = time.time()
         max_age = max(settings.quote_refresh_seconds, 1) * 5

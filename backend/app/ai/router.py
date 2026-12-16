@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
+from app.ai.compliance import DISCLAIMER_SUFFIX
 from app.ai.tools import validate_tool_arguments
+from app.core.tz import MARKET_TZ
 from app.providers.symbols import normalize_a_share_code
 
 
@@ -27,6 +30,17 @@ _NAMES = {
     "招商银行": "600036.SH",
     "贵州茅台": "600519.SH",
 }
+_INDEX_CODES = {
+    "上证指数": "000001.SH",
+    "深证成指": "399001.SZ",
+    "创业板指": "399006.SZ",
+}
+_INDEX_NAME_PATTERN = "(?:" + "|".join(_INDEX_CODES) + ")"
+_INDEX_PERFORMANCE = re.compile(
+    rf"(?:今日|今天|当前|现在)?\s*"
+    rf"(?P<names>{_INDEX_NAME_PATTERN}(?:\s*(?:和|与|、|以及)\s*{_INDEX_NAME_PATTERN})*)"
+    r"\s*(?:的)?表现(?:如何|怎样|怎么样)[？?。]?"
+)
 _TOOL_FIELDS = {
     "get_market_overview": set(),
     "get_quotes": {"codes"},
@@ -237,7 +251,7 @@ def route_deterministically(user_text: str) -> RoutingDecision | None:
     elif "回测" in text and primary:
         calls["run_backtest"] = _backtest_call(text, primary, False)
 
-    if any(marker in text for marker in ("三大指数", "上证指数", "深证成指", "创业板指", "指数概况")):
+    if any(marker in text for marker in ("三大指数", *_INDEX_CODES, "指数概况")):
         calls["get_market_overview"] = ToolCall("get_market_overview", {})
     if (
         "K线" in text
@@ -490,6 +504,29 @@ def _money(value: Any) -> str:
         return str(value)
 
 
+def _index_performance_answer(result: dict[str, Any], requested: str) -> str:
+    rows = result.get("indices") or []
+    by_code = {row.get("index") or row.get("code"): row for row in rows}
+    lines = []
+    for name in dict.fromkeys(re.findall(_INDEX_NAME_PATTERN, requested)):
+        row = by_code.get(_INDEX_CODES[name])
+        if row is None:
+            lines.append(f"{name}：暂时无法获取行情快照。")
+            continue
+        value, change = row.get("value"), row.get("changePercent")
+        point_text = f"点位 {value} 点" if value is not None else "点位暂无数据"
+        change_text = f"涨跌幅 {change}%" if change is not None else "涨跌幅暂无数据"
+        as_of = row.get("asOf") or row.get("timestamp")
+        if isinstance(as_of, int) and as_of > 0:
+            stamp = datetime.fromtimestamp(as_of / 1000, MARKET_TZ).strftime("%Y-%m-%d %H:%M")
+            time_text = f"上海时间 {stamp}"
+        else:
+            time_text = "数据时点未知"
+        freshness = "快照已过期" if row.get("stale") else "行情快照可能延迟"
+        lines.append(f"{name}：{point_text}，{change_text}（{time_text}，{freshness}）。")
+    return "\n".join(lines) + DISCLAIMER_SUFFIX
+
+
 def deterministic_tool_answer(
     tool_results: list[dict[str, Any]], *, user_text: str = ""
 ) -> str | None:
@@ -528,12 +565,16 @@ def deterministic_tool_answer(
             f"涨跌额 {row.get('change')} 元，涨跌幅 {row.get('changePercent')}%。"
             "不构成投资建议。"
         )
-    if name == "get_market_overview" and re.search(r"(?:多少点|点位是多少)", user_text):
-        rows = result.get("indices") or []
-        return "；".join(
-            f"{row.get('name')}点位 {row.get('value')} 点，涨跌幅 {row.get('changePercent')}%"
-            for row in rows
-        ) + "。不构成投资建议。"
+    if name == "get_market_overview":
+        performance = _INDEX_PERFORMANCE.fullmatch(user_text.strip())
+        if performance:
+            return _index_performance_answer(result, performance["names"])
+        if re.search(r"(?:多少点|点位是多少)", user_text):
+            rows = result.get("indices") or []
+            return "；".join(
+                f"{row.get('name')}点位 {row.get('value')} 点，涨跌幅 {row.get('changePercent')}%"
+                for row in rows
+            ) + "。不构成投资建议。"
     if name == "get_financials":
         rows = result.get("financials") or []
         if not rows:

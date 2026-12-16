@@ -257,6 +257,10 @@ def build_data_pack(user_id: str | None) -> dict:
             "missing": missing,
         },
     }
+    if settings.light_mode:
+        from app.services.forward_review import report
+
+        pack["forwardReview"] = report()
     return pack
 
 
@@ -270,6 +274,21 @@ def render_data_pack_text(pack: dict) -> str:
     lines.append(f"【数据包】交易日 {pack['tradeDate']}，范围：{'自选股个性化' if pack['scope']=='user' else '全局市场'}")
     lines.append("")
 
+    review = pack.get("forwardReview")
+    if review:
+        latest = review["latest"]
+        lines.append("# 盘后观察与次日复盘")
+        if latest:
+            lines.append(f"观察日 {latest['signalDate']}，验证日 {latest['targetDate']}")
+            for kind, label in (("rule", "规则"), ("ai", "AI")):
+                if latest[kind]:
+                    lines.append(f"{label}关注名单 " + "、".join(latest[kind]))
+                score = review[kind]
+                if score["samples"]:
+                    lines.append(f"{label}已验证 {score['samples']} 个样本，正收益比例 {score['hitRate']:.1%}，等权累计毛收益 {score['grossReturn']:.2%}，最大回撤 {score['maxDrawdown']:.2%}")
+            lines.append("仅统计目标交易日开盘至收盘的价格变化，未计费用和滑点，不代表实际成交。")
+        else:
+            lines.append("还没有满足数据覆盖要求的观察名单。")
     indices = pack.get("indices") or []
     if indices:
         lines.append("# 大盘指数（快照/最近收盘，免费源可能延迟）")
@@ -430,7 +449,7 @@ def _persist(
         row.content = content
         row.data_pack_json = dump_envelope(snapshot)
         row.source_note = note
-        row.model = settings.deepseek_model
+        row.model = "local" if engine == "local" else settings.deepseek_model
         row.error = error
         session.commit()
 
@@ -641,7 +660,12 @@ def get_brief(brief_id: str, user_id: str | None) -> dict | None:
 def generate_daily_global() -> None:
     """调度器入口：每日生成全局早报（user_id=None）。"""
     try:
-        generate(None)
+        if settings.light_mode and not settings.light_ai_enabled:
+            pack = build_data_pack(None)
+            _persist(uuid.uuid4().hex, None, market_today(), pack,
+                     render_data_pack_text(pack), "ready", engine="local")
+        else:
+            generate(None)
         logger.info("每日全局盘前早报已生成")
     except Exception as exc:  # noqa: BLE001
         logger.warning("每日全局早报生成失败: %s", exc)
