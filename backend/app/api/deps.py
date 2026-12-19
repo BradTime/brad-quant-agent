@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.auth_cookies import ACCESS_COOKIE
+from app.core.config import settings
 from app.core.security import decode_token, token_version_of
 from app.models.user import User
 from app.services import auth as auth_service
@@ -36,6 +37,16 @@ def get_current_user(
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "令牌已失效")
     return user
+
+
+def optional_market_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> User | None:
+    """Public chart reads get only the ordinary window, never a client-provided scope."""
+    if not settings.light_mode or (credentials is None and not request.cookies.get(ACCESS_COOKIE)):
+        return None
+    return get_current_user(request, credentials)
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:

@@ -159,6 +159,41 @@ def _add_prediction_ops_jobs(scheduler) -> None:
     )
 
 
+def _add_light_jobs(scheduler) -> None:
+    from app.core.config import settings
+    from app.services import forward_review, job_health, personal_review, research_sync
+
+    # Separate jobs/max_instances: a stalled all-market provider must not hold
+    # up a single user's gaps, morning summary or observations.
+    def add(name, fn, hour, minute, **kwargs):
+        scheduler.add_job(
+            job_health.tracked(name)(fn), "cron", hour=hour, minute=minute, id=name,
+            max_instances=1, coalesce=True, misfire_grace_time=1800, **kwargs,
+        )
+
+    add("light_core_sync", research_sync.scheduled_core, "16,20", 30)
+    for pool, enabled in (
+        ("research", settings.light_research_codes),
+        ("expanded", settings.light_expanded_codes),
+        ("market", settings.light_market_enabled),
+    ):
+        if enabled:
+            add(f"light_{pool}_sync", research_sync.scheduled_public, "16,20", 40, args=[pool])
+    add("personal_review", personal_review.run_daily, "21,23", 15)
+    # Restart can catch up settlement, never the creation of past judgments.
+    scheduler.add_job(personal_review.settle_due, "date", id="settle_personal_on_start",
+                      misfire_grace_time=600)
+    if settings.light_market_enabled:
+        add("forward_review", forward_review.run_daily, "21,23", 15)
+    else:
+        add("forward_review_settle", forward_review.settle_due, "21,23", 15)
+    if settings.enable_brief_scheduler:
+        from app.services import brief
+
+        add("personal_brief", brief.generate_daily_personal, settings.brief_cron_hour,
+            settings.brief_cron_minute)
+
+
 def start_scheduler():
     global _scheduler
     if _scheduler is not None:
@@ -188,7 +223,9 @@ def start_scheduler():
         logger.info("认证邮件 outbox 调度器已启动")
         return scheduler
 
-    if settings.eod_mode:
+    if settings.light_mode:
+        _add_light_jobs(scheduler)
+    elif settings.eod_mode:
         @job_health.tracked("eod_sync")
         def _eod_sync():
             from app.services import ingest
@@ -315,19 +352,15 @@ def start_scheduler():
             from datetime import timedelta
 
             from app.core.tz import market_today
-            from app.services import ingest
+            from app.services import eod, ingest
 
-            codes = ingest.watchlist_codes()
+            codes = eod.core_codes() if settings.light_mode else ingest.watchlist_codes()
             if not codes:
                 logger.info("自选股 EOD 回填跳过：自选为空")
                 return
             end = market_today()
-            if settings.light_mode:
-                from app.services.eod import fill_recent
-
-                if not market._xshg_calendar().is_session(end.isoformat()):
-                    return
-                recent = fill_recent(codes, end)
+            if settings.light_mode and not market._xshg_calendar().is_session(end.isoformat()):
+                return
             start = end - timedelta(days=max(settings.watchlist_eod_lookback_days, 1))
             ingest.backfill_codes(
                 codes,
@@ -337,8 +370,6 @@ def start_scheduler():
                 include_daily=not settings.eod_mode,
                 include_adjust=not settings.light_mode,
             )
-            if settings.light_mode and recent["failed"]:
-                raise RuntimeError(f"自选股日线未补齐 {len(recent['failed'])} 只")
 
         def _watchlist_eod_job() -> None:
             try:
@@ -362,9 +393,9 @@ def start_scheduler():
 
         @job_health.tracked("watchlist_news_refresh")
         def _watchlist_news_tracked() -> None:
-            from app.services import ingest
+            from app.services import eod, ingest
 
-            codes = ingest.watchlist_codes()
+            codes = eod.core_codes() if settings.light_mode else ingest.watchlist_codes()
             if not codes:
                 logger.info("自选股新闻刷新跳过：自选为空")
                 return
@@ -392,13 +423,6 @@ def start_scheduler():
                 coalesce=True,
                 misfire_grace_time=1800,
             )
-
-    if settings.light_mode:
-        from app.services.forward_review import run_daily
-
-        scheduler.add_job(job_health.tracked("forward_review")(run_daily),
-                          "cron", hour="21,23", minute=15, id="forward_review",
-                          max_instances=1, coalesce=True, misfire_grace_time=1800)
 
     if settings.enable_brief_scheduler:
         from app.services import brief

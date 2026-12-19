@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, optional_market_user
 from app.core.asof import parse_as_of
+from app.core.config import settings
 from app.core.response import error, success
 from app.models.user import User
 from app.schemas.market import ScreenRequest
-from app.services import market
+from app.services import light_review, market, personal_review, research_pools, research_sync
 from app.services import rate_limit as rate_limit_service
 
 router = APIRouter()
@@ -47,8 +48,13 @@ def popular(limit: int = 20, _user: User = Depends(get_current_user)) -> dict:
 
 
 @router.get("/quote/{code}")
-def quote(code: str, _user: User = Depends(get_current_user)) -> dict:
-    q = market.get_quote(code)
+def quote(code: str, _user: User = Depends(get_current_user), response: Response = None) -> dict:
+    if settings.light_mode:
+        if response is not None:
+            response.headers["Cache-Control"] = "private, no-store"
+        q = market.get_quote(code, user_id=str(_user.id))
+    else:
+        q = market.get_quote(code)
     if q is None:
         return error("未找到该标的的实时行情", code=404, http_status=404)
     return success(q)
@@ -60,10 +66,17 @@ def indexes(_user: User = Depends(get_current_user)) -> dict:
 
 
 @router.get("/kline")
-def kline(symbol: str, period: str = "day", count: int = 100) -> dict:
+def kline(
+    symbol: str, period: str = "day", count: int = 100,
+    user: User | None = Depends(optional_market_user), response: Response = None,
+) -> dict:
     n = max(1, min(count, _MAX_KLINE_COUNT))
-    result = market.get_kline(symbol, period, n)
-    return success(result)
+    if settings.light_mode:
+        if response is not None:
+            response.headers["Cache-Control"] = "private, no-store"
+        if getattr(user, "id", None):
+            return success(market.get_kline(symbol, period, n, user_id=str(user.id)))
+    return success(market.get_kline(symbol, period, n))
 
 
 @router.get("/instruments")
@@ -132,15 +145,73 @@ def refresh(code: str, user: User = Depends(get_current_user)) -> dict:
             code=429,
             http_status=429,
         )
-    result = market.refresh_stock(canonical)
+    result = market.refresh_stock(canonical, user_id=uid)
     return success(result)
 
 
 @router.get("/forward-review")
 def forward_review(_user: User = Depends(get_current_user)) -> dict:
-    from app.core.config import settings
     from app.services import forward_review as review
 
     if not settings.light_mode:
         return success({"enabled": False})
-    return success({"enabled": True, "aiEnabled": settings.light_ai_enabled, **review.report()})
+    return success({"enabled": True, "aiEnabled": settings.light_ai_enabled,
+                    "marketEnabled": settings.light_market_enabled, **review.report()})
+
+
+@router.get("/data-quality")
+def data_quality(
+    response: Response, pool: research_pools.Pool = "core", user: User = Depends(get_current_user),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    if not settings.light_mode:
+        return success({"enabled": False})
+    return success(research_pools.quality(str(user.id), pool))
+
+
+@router.post("/data-quality/refresh", status_code=202)
+def refresh_core(background_tasks: BackgroundTasks, user: User = Depends(get_current_user)):
+    if not settings.light_mode:
+        raise HTTPException(409, "轻量模式未开启")
+    uid = str(user.id)
+    wait = rate_limit_service.acquire_refresh_cooldown(uid, "core")
+    if wait is not None:
+        return error(f"请 {int(wait) + 1} 秒后重试", code=429, http_status=429)
+    task = research_sync.reserve("core", uid)
+    if task:
+        background_tasks.add_task(research_sync.execute, task)
+        background_tasks.add_task(personal_review.settle_due, uid)
+    return success({"started": bool(task)})
+
+
+@router.get("/personal-review")
+def personal_history(response: Response, user: User = Depends(get_current_user)) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    if not settings.light_mode:
+        return success({"enabled": False})
+    return success(personal_review.report(str(user.id)))
+
+
+@router.get("/light-panel")
+def light_panel_view(response: Response, user: User = Depends(get_current_user)) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    if not settings.light_mode:
+        return success({"enabled": False})
+    return success(light_review.current(str(user.id)))
+
+
+@router.post("/light-panel")
+def light_panel_record(user: User = Depends(get_current_user)) -> dict:
+    if not settings.light_mode:
+        raise HTTPException(409, "轻量模式未开启")
+    return success(light_review.record(str(user.id)))
+
+
+@router.post("/personal-review")
+def verify_personal(record: bool = False, user: User = Depends(get_current_user)) -> dict:
+    if not settings.light_mode:
+        raise HTTPException(409, "轻量模式未开启")
+    uid = str(user.id)
+    personal_review.settle_due(uid)
+    result = personal_review.record(uid) if record else "checked"
+    return success({"action": result, **personal_review.report(uid)})

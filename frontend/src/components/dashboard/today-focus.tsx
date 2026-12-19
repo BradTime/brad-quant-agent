@@ -30,7 +30,7 @@ export function TodayFocus({ className }: { className?: string }) {
   const userId = useAuthStore((state) => state.user?.id);
 
   const { data: brief } = useQuery({
-    queryKey: ['brief', 'latest'],
+    queryKey: ['brief', 'latest', userId],
     queryFn: () => getLatestBrief(),
     enabled: Boolean(userId),
     staleTime: 60_000,

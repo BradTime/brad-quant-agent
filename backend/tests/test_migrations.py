@@ -71,7 +71,7 @@ INDUSTRY_MEMBERSHIP_REVISION = "20261025_0031"
 MONEYFLOW_HISTORY_REVISION = "20261025_0032"
 MONEYFLOW_AVAILABILITY_REVISION = "20261025_0033"
 DAILY_BASIC_HISTORY_REVISION = "20261025_0034"
-HEAD_REVISION = "20261216_0035"
+HEAD_REVISION = "20261219_0037"
 HNSW_INDEX = "ix_documents_embedding_hnsw"
 LEGACY_TABLES = frozenset(
     {
@@ -154,6 +154,9 @@ POST_BASELINE_TABLES = frozenset(
         "tushare_moneyflow_daily",
         "daily_basic_history_snapshots",
         "forward_screens",
+        "research_pool_days",
+        "personal_observations",
+        "light_panel_reviews",
         "tushare_daily_basic",
         "decision_room_controls",
         "decision_room_audits",

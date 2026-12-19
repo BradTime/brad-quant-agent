@@ -23,6 +23,7 @@ import {
 import { ChatPanel } from '@/components/ai/chat-panel';
 import { SourceNote } from '@/components/market/source-note';
 import { marketApi, type KlinePeriod, type StockQuote } from '@/lib/api/market';
+import { researchKeys } from '@/lib/api/personal-research';
 import { selectDisplayQuote } from '@/lib/api/quote-selection';
 import { watchlistApi } from '@/lib/api/watchlist';
 import { watchlistQueryKeys } from '@/components/market/watchlist-query-keys';
@@ -104,8 +105,9 @@ export default function StockDetailPage() {
   } = useMarketSocket(rawCode ? [quoteTopic] : []);
 
   const { data: quote, dataUpdatedAt: quoteReceivedAt, isError: quoteError, error: quoteErr } = useQuery({
-    queryKey: ['market', 'quote', rawCode],
+    queryKey: ['market', 'quote', rawCode, userId],
     queryFn: () => marketApi.getQuote(rawCode),
+    enabled: !!userId && !!rawCode,
     refetchInterval: (query) => {
       const err = query.state.error as unknown as ApiResponse | undefined;
       if (err?.code === ERROR_CODES.NOT_FOUND) return false;
@@ -137,14 +139,19 @@ export default function StockDetailPage() {
   });
 
   const { data: klineResult, isLoading: klineLoading } = useQuery({
-    queryKey: ['market', 'kline', canonical, period],
+    queryKey: ['market', 'kline', canonical, period, userId],
     queryFn: () => marketApi.getKline(canonical, period, 250),
-    enabled: !!canonical,
+    enabled: !!canonical && !!userId,
     retry: false,
   });
   const kline = klineResult?.bars ?? [];
   const klineQuality = klineResult?.dataQuality;
   const klineMeta = klineResult?.meta;
+  const missingInstrument = isQuoteNotFound && !profile?.code && !kline.length;
+  const continuous = klineMeta?.consecutive;
+  const gap = continuous != null && continuous < kline.length;
+  const subRequired = { macd: 26, kdj: 9, rsi: 13, none: 0 }[sub];
+  const hideSub = gap || (continuous != null && continuous < subRequired);
 
   const { data: capitalPayload } = useQuery({
     queryKey: ['market', 'capital', canonical],
@@ -203,18 +210,23 @@ export default function StockDetailPage() {
       if (isWatched) await watchlistApi.remove(canonical);
       else {
         const group = newWatchGroup.trim() || watchGroup || '默认分组';
-        await watchlistApi.add(canonical, { name: q?.name, group });
+        await watchlistApi.add(canonical, { name: q?.name || profile?.name, group });
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: watchlistQueryKeys.all(userId) });
       queryClient.invalidateQueries({ queryKey: watchlistQueryKeys.groups(userId) });
+      queryClient.invalidateQueries({ queryKey: ['market', 'quote', rawCode] });
+      queryClient.invalidateQueries({ queryKey: ['market', 'kline', canonical] });
+      queryClient.invalidateQueries({ queryKey: researchKeys.all(userId) });
     },
   });
 
   const refresh = useMutation({
     mutationFn: () => marketApi.refresh(canonical),
     onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: researchKeys.all(userId) });
+      queryClient.invalidateQueries({ queryKey: ['market', 'quote', rawCode] });
       queryClient.invalidateQueries({ queryKey: ['market', 'kline', canonical] });
       queryClient.invalidateQueries({ queryKey: ['market', 'capital', canonical] });
       queryClient.invalidateQueries({ queryKey: ['market', 'financials', canonical] });
@@ -232,7 +244,7 @@ export default function StockDetailPage() {
 
   return (
     <RequireAuth>
-      {isQuoteNotFound ? (
+      {missingInstrument ? (
         <div className="container mx-auto max-w-lg p-10 text-center">
           <h1 className="font-display text-2xl tracking-tight">未找到该标的</h1>
           <p className="mt-2 text-sm text-muted-foreground">
@@ -260,7 +272,7 @@ export default function StockDetailPage() {
               variant="outline"
               size="sm"
               onClick={() => refresh.mutate()}
-              disabled={refresh.isPending || isQuoteNotFound}
+              disabled={refresh.isPending}
             >
               <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refresh.isPending && 'animate-spin')} />
               {refresh.isPending ? '落库中…' : '刷新数据'}
@@ -291,7 +303,7 @@ export default function StockDetailPage() {
               variant={isWatched ? 'default' : 'outline'}
               size="sm"
               onClick={() => toggleWatch.mutate()}
-              disabled={toggleWatch.isPending || isQuoteNotFound}
+              disabled={toggleWatch.isPending}
             >
               {isWatched ? (
                 <><StarOff className="mr-1.5 h-3.5 w-3.5" /> 移出自选</>
@@ -307,7 +319,7 @@ export default function StockDetailPage() {
           <CardContent className="flex flex-wrap items-end justify-between gap-4 p-5">
             <div>
               <div className="flex items-center gap-3">
-                <h1 className="font-display text-2xl tracking-tight">{q?.name || canonical}</h1>
+                <h1 className="font-display text-2xl tracking-tight">{q?.name || profile?.name || canonical}</h1>
                 <span className="font-mono text-sm text-muted-foreground">{canonical}</span>
                 {profile?.industry && (
                   <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
@@ -329,23 +341,23 @@ export default function StockDetailPage() {
             </div>
             <div className="flex flex-col items-end gap-1.5 text-xs text-muted-foreground">
               <span className="inline-flex items-center gap-1">
-                {wsStatus === 'open' ? (
+                {klineMeta?.window ? '盘后资料 · 不可撮合' : wsStatus === 'open' ? (
                   <><Wifi className="h-3.5 w-3.5 text-up" /> 实时推送</>
                 ) : (
                   <><WifiOff className="h-3.5 w-3.5" /> 未连接</>
                 )}
               </span>
               <SourceNote
-                source={q?.staleReason === 'last_close' ? '落库收盘价' : '东方财富·快照'}
+                source={q?.staleReason === 'last_close' || klineMeta?.window ? '落库收盘价' : '东方财富·快照'}
                 asOf={q?.asOf}
                 staleReason={q?.staleReason}
                 executable={q?.executable}
-                limited={q != null && q.asOf == null}
+                limited={q?.asOf == null}
               />
               <div className="tnum mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-right">
-                <span>今开 {q?.open != null ? q.open.toFixed(2) : '—'}</span>
+                <span>{q?.staleReason === 'last_close' ? '当日开盘' : '今开'} {q?.open != null ? q.open.toFixed(2) : '—'}</span>
                 <span>最高 {q?.high != null ? q.high.toFixed(2) : '—'}</span>
-                <span>昨收 {q?.yesterdayClose != null ? q.yesterdayClose.toFixed(2) : '—'}</span>
+                <span>{q?.staleReason === 'last_close' ? '前收' : '昨收'} {q?.yesterdayClose != null ? q.yesterdayClose.toFixed(2) : '—'}</span>
                 <span>最低 {q?.low != null ? q.low.toFixed(2) : '—'}</span>
               </div>
             </div>
@@ -421,6 +433,14 @@ export default function StockDetailPage() {
                 </div>
               </CardHeader>
               <CardContent>
+                {period === 'day' && klineMeta?.window && (
+                  <div className="mb-3 rounded-md bg-muted/60 p-3 text-xs leading-5 text-muted-foreground">
+                    截至 {klineMeta.tradeDate} · 最近 {klineMeta.window} 个交易日有 {kline.length} 根有效日线，
+                    连续 {klineMeta.consecutive ?? 0} 日。MA20 需 20 日，MA60 需 60 日，长周期观察需 120 日。
+                    {sub !== 'none' && ` ${sub.toUpperCase()} 至少需 ${subRequired} 日。`}
+                    {gap ? ' 行情不连续，已暂停叠加指标。' : hideSub && ' 样本不足，暂不显示副图。'}
+                  </div>
+                )}
                 {klineQuality === 'invalid_ohlc' && (
                   <p className="mb-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700">
                     部分异常 K 线已隔离，当前图表仅展示通过 OHLC 校验的数据。
@@ -432,7 +452,7 @@ export default function StockDetailPage() {
                   </div>
                 ) : kline.length > 0 ? (
                   <div data-testid="stock-kline-chart">
-                    <CandlestickChart data={kline} overlay={overlay} sub={sub} height={460} />
+                    <CandlestickChart data={kline} overlay={gap ? 'none' : overlay} sub={hideSub ? 'none' : sub} height={460} />
                   </div>
                 ) : (
                   <div className="flex h-[460px] flex-col items-center justify-center gap-3 text-muted-foreground">
@@ -473,9 +493,9 @@ export default function StockDetailPage() {
                 {panel === 'overview' && (
                   <div>
                     <div className="mb-3 flex justify-end">
-                      <SourceNote source="东方财富" freshness="盘后" limited={!profile?.industry} />
+                      <SourceNote source={profile?.source || '东方财富'} freshness="盘后" limited={!profile?.industry} />
                     </div>
-                    {profile && (profile.industry || profile.totalMarketCap) ? (
+                    {profile && (profile.industry || profile.totalMarketCap || profile.listDate) ? (
                       <dl className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3">
                         <Field label="所属行业" value={profile.industry ?? '—'} />
                         <Field label="上市日期" value={profile.listDate ?? '—'} />

@@ -81,8 +81,9 @@ def ready() -> dict:
             payload["schedulerRunning"] = scheduler_running()
             if not scheduler_running():
                 reasons.append("scheduler_not_running")
+        required_jobs = ["eod_sync"] if settings.eod_mode else ["refresh_quotes", "refresh_indices"]
         ok, job_reasons = job_health.is_healthy(
-            required_jobs=["eod_sync"] if settings.eod_mode else ["refresh_quotes", "refresh_indices"],
+            required_jobs=["light_core_sync"] if settings.light_mode else required_jobs,
             max_consecutive_failures=5,
         )
         if not ok:

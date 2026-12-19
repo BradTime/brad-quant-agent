@@ -7,8 +7,12 @@ the in-memory cache (cold-start triggers one live fetch via the market service).
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import delete, select, update
 
+from app.core.config import settings
+from app.core.tz import MARKET_TZ
 from app.db.session import SessionLocal
 from app.models.watchlist import WatchlistItem
 from app.providers import symbols
@@ -29,11 +33,17 @@ def list_items(user_id: str) -> list[dict]:
         rows = list(session.execute(stmt).scalars().all())
 
     # 缓存优先（不触发实时拉取）；命中不到的用 DB 最近收盘兜底，保证列表永不因数据源限流而阻塞。
-    quotes = market.quotes_map_snapshot()
+    quotes = {} if settings.light_mode else market.quotes_map_snapshot()
+    target = market.recent_sessions(market._closed_through(), 1)[0] if settings.light_mode else None
 
     out: list[dict] = []
     for r in rows:
         q = quotes.get(r.code) or market.get_cached_or_last_quote(r.code)
+        trade_day = (
+            datetime.fromtimestamp(q["asOf"] / 1000, MARKET_TZ).date()
+            if target and q and q.get("asOf") else None
+        )
+        stale = bool(target and trade_day != target)
         out.append(
             {
                 "code": r.code,
@@ -41,8 +51,10 @@ def list_items(user_id: str) -> list[dict]:
                 "group": r.group_name,
                 "sortOrder": r.sort_order,
                 "price": q.get("price") if q else None,
-                "change": q.get("change") if q else None,
-                "changePercent": q.get("changePercent") if q else None,
+                "change": q.get("change") if q and not stale else None,
+                "changePercent": q.get("changePercent") if q and not stale else None,
+                "tradeDate": trade_day.isoformat() if trade_day else None,
+                "stale": stale,
                 "createdAt": r.created_at.isoformat() if r.created_at else None,
             }
         )

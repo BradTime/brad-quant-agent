@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import multiprocessing
 from contextlib import ExitStack
+from dataclasses import dataclass
 from datetime import date, datetime
 
+from app.core.dtutil import parse_date
 from app.providers import symbols
 from app.providers.baostock_provider import BaoStockProvider, _bs_session, _collect
 from app.providers.base import BarDTO
@@ -15,6 +17,36 @@ def is_stock(code: str) -> bool:
     six, exchange = symbols.split_canonical(code)
     prefixes = {"SH": ("60", "68"), "SZ": ("00", "30"), "BJ": ("43", "83", "87", "88", "92")}
     return len(six) == 6 and six.isdigit() and six.startswith(prefixes.get(exchange, ()))
+
+
+@dataclass
+class RecentSeries:
+    bars: list[BarDTO]
+    suspended: set[date]
+    st: dict[date, bool]
+
+
+def _recent_stocks(bs, code, start, end):
+    """Preserve non-trading evidence instead of treating flat bars as closes."""
+    result = bs.query_history_k_data_plus(
+        symbols.to_baostock(code),
+        "date,open,high,low,close,volume,amount,tradestatus,isST",
+        start_date=start, end_date=end, frequency="d", adjustflag="3",
+    )
+    series = RecentSeries([], set(), {})
+    for stamp, op, high, low, close, volume, amount, trading, st in _collect(result):
+        day = parse_date(stamp)
+        if not day or day in series.st or trading not in {"0", "1"} or st not in {"0", "1"}:
+            raise ValueError("日线状态不可核实")
+        series.st[day] = st == "1"
+        if trading == "0":
+            series.suspended.add(day)
+            continue
+        series.bars.append(BarDTO(
+            code=code, dt=datetime.combine(day, datetime.min.time()),
+            open=op, high=high, low=low, close=close, volume=volume, amount=amount,
+        ))
+    return series
 
 
 def _sina(code: str, day: str, start: str | None = None):
@@ -40,7 +72,7 @@ def _sina(code: str, day: str, start: str | None = None):
     ]
 
 
-def _serve(pipe, source):
+def _serve(pipe, source, include_suspended):
     import contextlib
     import io
 
@@ -60,7 +92,9 @@ def _serve(pipe, source):
                         bs = stack.enter_context(_bs_session())
                         if start:
                             pipe.send((True, "connected"))
-                    if recent:
+                    if recent and is_stock(code):
+                        data = _recent_stocks(bs, code, start, day)
+                    elif recent:
                         data = BaoStockProvider.session_daily_bars(bs, code, start, day)
                     elif start:
                         data = _history(bs, code, start, day, index)
@@ -75,7 +109,8 @@ def _serve(pipe, source):
                         data = {
                             symbols.from_baostock(c): name
                             for c, status, name in rows
-                            if status == "1" and is_stock(symbols.from_baostock(c))
+                            if (status == "1" or (include_suspended and status == "0"))
+                            and is_stock(symbols.from_baostock(c))
                         }
                 elif code:
                     data = _sina(code, day, start)
@@ -96,8 +131,9 @@ class HistoryLoginError(ConnectionError):
 
 
 class Worker:
-    def __init__(self, source: str):
+    def __init__(self, source: str, *, include_suspended: bool = False):
         self.source = source
+        self.include_suspended = include_suspended
         self.process = None
 
     def request(
@@ -107,7 +143,9 @@ class Worker:
         if opening:
             ctx = multiprocessing.get_context("spawn")
             self.pipe, child = ctx.Pipe()
-            self.process = ctx.Process(target=_serve, args=(child, self.source), daemon=True)
+            self.process = ctx.Process(
+                target=_serve, args=(child, self.source, self.include_suspended), daemon=True
+            )
             self.process.start()
             child.close()
         try:

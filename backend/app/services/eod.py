@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from datetime import date
+from datetime import UTC, date
 from functools import partial
 
 from sqlalchemy import select
@@ -13,12 +13,19 @@ from sqlalchemy.dialects.postgresql import insert
 from app.core.config import settings
 from app.core.tz import market_now
 from app.db.session import SessionLocal
-from app.models.market import DailyBar, Instrument
+from app.models.ingestion import TushareBootstrapDailyManifest
+from app.models.market import (
+    DailyBar,
+    Instrument,
+    InstrumentStatusHistory,
+    InstrumentSuspensionDaily,
+)
 from app.models.trading import SimPosition
 from app.models.watchlist import WatchlistItem
-from app.providers.eod import Worker, is_stock
+from app.providers.eod import RecentSeries, Worker, is_stock
 from app.providers.symbols import normalize_a_share_code
 from app.services import ingest, market
+from app.services.research_quality import bar_issue, full_day_halt
 
 logger = logging.getLogger(__name__)
 INDEX_NAMES = {"000001.SH": "上证指数", "399001.SZ": "深证成指", "399006.SZ": "创业板指"}
@@ -202,8 +209,7 @@ def sync(day: date | None = None, *, check_only=False, sample: int | None = None
             w.close()
 
 
-def _recent_bars(worker, code, gaps):
-    bars = worker.request(code, max(gaps), start=min(gaps), recent=True)
+def _recent_bars(bars, code, gaps):
     valid = {}
     for bar in bars:
         day = bar.dt.date()
@@ -214,14 +220,111 @@ def _recent_bars(worker, code, gaps):
         except ValueError:
             continue
         if fields["volume"] and fields["amount"]:
+            if day in valid and valid[day] != bar:
+                raise ValueError("同一交易日日线冲突")
             valid[day] = bar
     return list(valid.values())
 
 
-def fill_recent(codes, end, count=120):
-    """Fill only missing sessions. Keep sealed snapshots and valid local bars intact."""
-    from app.models.ingestion import TushareBootstrapDailyManifest
-    from app.models.market import InstrumentSuspensionDaily
+def _record_status(code: str, series: RecentSeries, gaps: set[date]) -> None:
+    days = gaps.intersection(series.st)
+    if not days:
+        return
+    stamp = market_now().astimezone(UTC)
+    with SessionLocal.begin() as db:
+        history = list(db.scalars(select(InstrumentStatusHistory).where(
+            InstrumentStatusHistory.code == code,
+            InstrumentStatusHistory.start_date <= max(days),
+        )))
+        new = []
+        for day in sorted(days):
+            old = [r for r in history if r.start_date <= day and (not r.end_date or r.end_date >= day)]
+            if any((r.status_type in {"st", "star_st"}) != series.st[day] for r in old):
+                raise ValueError("ST 证据冲突")
+            if not old:
+                new.append(dict(code=code, start_date=day, end_date=day,
+                                status_type="st" if series.st[day] else "normal", source="baostock",
+                                fetched_at=stamp))
+        if new:
+            db.execute(insert(InstrumentStatusHistory).values(new).on_conflict_do_nothing())
+        suspended = [
+            dict(code=code, trade_date=day, reason="tradestatus=0", source="baostock", fetched_at=stamp)
+            for day in days.intersection(series.suspended)
+        ]
+        if suspended:
+            db.execute(insert(InstrumentSuspensionDaily).values(suspended).on_conflict_do_nothing())
+
+
+def _fill_symbol(code, days, sealed, workers, failures):
+    now = market_now()
+    with SessionLocal() as db:
+        existing = {r.trade_date: r for r in db.scalars(
+            select(DailyBar).where(DailyBar.code == code, DailyBar.trade_date.in_(days))
+        )}
+        halted = {r.trade_date for r in db.scalars(select(InstrumentSuspensionDaily).where(
+            InstrumentSuspensionDaily.code == code, InstrumentSuspensionDaily.trade_date.in_(days)
+        )) if full_day_halt(r.reason)}
+        instrument = db.get(Instrument, code)
+        listed = instrument.list_date if instrument else None
+        delisted = instrument.delist_date if instrument else None
+    target = {d for d in days if (not listed or d >= listed) and (not delisted or d < delisted)}
+    gaps = target - existing.keys() - halted
+    issues = []
+    if any(bar_issue(row, now) or d in halted for d, row in existing.items()):
+        issues.append("已有行情冲突，需核实原始来源")
+    if gaps & sealed:
+        issues.append("快照已锁定，需核实历史数据")
+    added = 0
+    attempts = {}
+    for worker in workers:
+        writable = gaps - sealed
+        if not writable:
+            break
+        source = worker.source
+        if source == "akshare_sina" and (not is_stock(code) or code in settings.index_code_list):
+            continue
+        if failures[source] >= 3:
+            attempts[source] = "连续失败，下一轮重试"
+            continue
+        try:
+            series = worker.request(code, max(writable), start=min(writable), recent=True)
+        except Exception as exc:
+            failures[source] += 1
+            attempts[source] = "超时" if isinstance(exc, TimeoutError) else "数据源不可用"
+            continue
+        try:
+            if isinstance(series, RecentSeries):
+                if instrument is None and series.st:
+                    _prepare({code: code}, days[-1], source)
+                _record_status(code, series, writable)
+                gaps -= series.suspended & writable
+                bars = _recent_bars(series.bars, code, writable - series.suspended)
+            else:
+                bars = _recent_bars(series, code, writable)
+            if not bars:
+                attempts[source] = "确认停牌" if not gaps - sealed else "无有效数据"
+                continue
+            failures[source] = 0
+            stamps = {b.dt.date() for b in bars}
+            if instrument is None:
+                _prepare({code: INDEX_NAMES.get(code, code)}, days[-1], source)
+            inserted = ingest._standalone_dataset_write(
+                code, "daily", "1d", min(stamps).isoformat(), max(stamps).isoformat(),
+                partial(ingest._store_daily, code, bars, source, insert_only=True),
+            )
+            added += inserted
+            attempts[source] = f"补入 {inserted} 日"
+            gaps -= stamps
+        except ValueError:
+            issues.append("数据证据冲突，需核实原始来源")
+            break
+    if gaps - sealed:
+        issues.append(f"尚缺 {len(gaps - sealed)} 日，下一轮重试")
+    return {"inserted": added, "attempts": attempts, "issues": issues}
+
+
+def fill_recent(codes, end, count=120, *, on_progress=None):
+    """Fill gaps only, report failures per code, and leave sealed or conflicting data intact."""
 
     days = market.recent_sessions(min(end, market._closed_through()), min(count, 120))
     result = {"inserted": 0, "failed": []}
@@ -229,61 +332,23 @@ def fill_recent(codes, end, count=120):
     # Worker.request already times out individual calls. Stop retrying a failed
     # service across the entire list, then probe it anew on the next scheduled run.
     failures = Counter()
-    max_failures = 3
     try:
         with SessionLocal() as db:
             sealed = set(db.scalars(select(TushareBootstrapDailyManifest.trade_date).where(
                 TushareBootstrapDailyManifest.trade_date.in_(days))))
         for code in dict.fromkeys(codes):
-            with SessionLocal() as db:
-                existing = set(db.scalars(select(DailyBar.trade_date).where(
-                    DailyBar.code == code, DailyBar.trade_date.in_(days),
-                    DailyBar.source != "ci_fixture")))
-                halted = set(db.scalars(select(InstrumentSuspensionDaily.trade_date).where(
-                    InstrumentSuspensionDaily.code == code,
-                    InstrumentSuspensionDaily.trade_date.in_(days))))
-                instrument = db.get(Instrument, code)
-                listed = instrument.list_date if instrument else None
-                delisted = instrument.delist_date if instrument else None
-            gaps = {d for d in days if (not listed or d >= listed)
-                    and (not delisted or d < delisted)} - existing - halted
-            for worker in workers:
-                writable = gaps - sealed
-                if not writable:
-                    break
-                source = worker.source
-                if failures[source] >= max_failures:
-                    continue
-                if source == "akshare_sina" and (not is_stock(code) or code in settings.index_code_list):
-                    continue
-                try:
-                    bars = _recent_bars(worker, code, writable)
-                except Exception as exc:
-                    failures[source] += 1
-                    if isinstance(exc, (ConnectionError, TimeoutError, EOFError)):
-                        failures[source] = max_failures
-                    logger.warning("%s %s 日线失败 %s", code, source, type(exc).__name__)
-                    continue
-                if not bars:
-                    failures[source] += 1
-                    continue
-                failures[source] = 0
-                stamps = {b.dt.date() for b in bars}
-                try:
-                    if instrument is None:
-                        _prepare({code: INDEX_NAMES.get(code, code)}, end, source)
-                    result["inserted"] += ingest._standalone_dataset_write(
-                        code,"daily","1d",min(stamps).isoformat(),max(stamps).isoformat(),
-                        partial(ingest._store_daily, code, bars, source, insert_only=True))
-                    gaps -= stamps
-                except Exception as exc:
-                    logger.warning("%s 日线写入失败 %s", code, type(exc).__name__)
-                    break
-            if gaps:
+            try:
+                info = _fill_symbol(code, days, sealed, workers, failures)
+            except Exception as exc:
+                logger.warning("%s 日线同步失败 %s", code, type(exc).__name__)
+                info = {"inserted": 0, "attempts": {}, "issues": ["读写失败，下一轮重试"]}
+            result["inserted"] += info["inserted"]
+            if info["issues"]:
                 result["failed"].append(code)
-                logger.warning("%s 缺少日线 %s", code, ",".join(d.isoformat() for d in sorted(gaps)))
+            if on_progress is not None:
+                on_progress(code, info)
     finally:
         for worker in workers:
             worker.close()
-    market._read_closes.cache_clear()
+        market._read_closes.cache_clear()
     return result

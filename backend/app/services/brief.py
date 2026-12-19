@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.agents import brief_graph
 from app.ai.compliance import enforce_compliance
@@ -24,8 +26,9 @@ from app.core.tz import MARKET_TZ, market_now, market_today
 from app.db.session import SessionLocal
 from app.models.brief import MorningBrief
 from app.models.extra import DragonTiger, NewsItem
+from app.models.user import User
 from app.providers import llmquant
-from app.services import market, rag, watchlist
+from app.services import market, personal_brief, rag, rate_limit, research_pools, watchlist
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +103,8 @@ def _recent_news(
             .where(
                 NewsItem.published_at.is_not(None),
                 NewsItem.published_at >= recent_since,
+                NewsItem.published_at <= now,
+                NewsItem.fetched_at <= now.replace(tzinfo=MARKET_TZ).astimezone(UTC),
             )
             .order_by(NewsItem.published_at.desc())
             .limit(limit)
@@ -113,6 +118,7 @@ def _recent_news(
             # 回退：仍要求事件时刻（发布优先，否则入库）落在 max_fallback 内
             fallback = (
                 select(NewsItem)
+                .where(NewsItem.fetched_at <= now.replace(tzinfo=MARKET_TZ).astimezone(UTC))
                 .order_by(
                     NewsItem.published_at.desc().nullslast(),
                     NewsItem.fetched_at.desc(),
@@ -125,7 +131,7 @@ def _recent_news(
             rows = []
             for row in candidates:
                 instant = _news_instant(row)
-                if instant is None or instant < fallback_since:
+                if instant is None or not fallback_since <= instant <= now:
                     continue
                 rows.append(row)
                 if len(rows) >= limit:
@@ -154,7 +160,7 @@ def _recent_dragon_tiger(days: int = 5, limit: int = 12) -> list[dict]:
     with SessionLocal() as session:
         stmt = (
             select(DragonTiger)
-            .where(DragonTiger.trade_date >= since)
+            .where(DragonTiger.trade_date.between(since, market._closed_through()))
             .order_by(DragonTiger.net_buy.desc().nullslast())
             .limit(limit)
         )
@@ -171,7 +177,7 @@ def _recent_dragon_tiger(days: int = 5, limit: int = 12) -> list[dict]:
     ]
 
 
-def build_data_pack(user_id: str | None) -> dict:
+def build_data_pack(user_id: str | None, *, local_only: bool = False) -> dict:
     # 早报生成必须是 cache/DB-only，不能在请求或定时任务中触发实时源阻塞抓取。
     indices = market.indices_snapshot()
 
@@ -207,13 +213,14 @@ def build_data_pack(user_id: str | None) -> dict:
 
     # RAG：用近期新闻主题检索相关背景（更早新闻 / 历史早报），为研判提供延续性上下文
     rag_query = " ".join(n.get("title", "") for n in recent_news[:5] if n.get("title"))
-    related_knowledge = rag.retrieve(rag_query, k=5) if rag_query.strip() else []
+    retrieve = not local_only and bool(rag_query.strip())
+    related_knowledge = rag.retrieve(rag_query, k=5) if retrieve else []
 
     # 海外宏观：经 LLMQuant Data（MCP）取美国宏观快照；失败/无 key/无 npx 自动降级为空（带缓存）
-    us_macro = llmquant.get_us_macro_snapshot()
+    us_macro = [] if local_only else llmquant.get_us_macro_snapshot()
 
     # 量化知识背景：用近期新闻主题对 LLMQuant wiki 做语义检索（带缓存），给消息面/研究分析师补概念背景
-    quant_knowledge = llmquant.search_quant_knowledge(rag_query) if rag_query.strip() else []
+    quant_knowledge = llmquant.search_quant_knowledge(rag_query) if retrieve else []
 
     missing = list(_MISSING)
     if news_bundle.get("recentMissing"):
@@ -257,7 +264,7 @@ def build_data_pack(user_id: str | None) -> dict:
             "missing": missing,
         },
     }
-    if settings.light_mode:
+    if settings.light_mode and not user_id:
         from app.services.forward_review import report
 
         pack["forwardReview"] = report()
@@ -268,7 +275,7 @@ def _fmt_pct(v) -> str:
     return f"{v:+.2f}%" if isinstance(v, (int, float)) else "—"
 
 
-def render_data_pack_text(pack: dict) -> str:
+def render_data_pack_text(pack: dict, *, for_model: bool = True) -> str:
     """把数据包渲染成给模型的可读文本（只含真实数据 + 明确的缺口标注）。"""
     lines: list[str] = []
     lines.append(f"【数据包】交易日 {pack['tradeDate']}，范围：{'自选股个性化' if pack['scope']=='user' else '全局市场'}")
@@ -393,7 +400,10 @@ def render_data_pack_text(pack: dict) -> str:
         lines.append(f"- {m}")
 
     lines.append("")
-    lines.append("请基于以上**真实数据**生成今日盘前早报；数据包没有的内容一律按「暂无数据接入」处理。")
+    if for_model:
+        lines.append("请基于以上**真实数据**生成今日盘前早报；数据包没有的内容一律按「暂无数据接入」处理。")
+    else:
+        lines.append("本地数据摘要，未调用 AI，不构成投资建议。")
     return "\n".join(lines)
 
 
@@ -657,13 +667,52 @@ def get_brief(brief_id: str, user_id: str | None) -> dict | None:
         return _to_dict(row, with_pack=True)
 
 
+def personal_summary(user_id: str) -> dict:
+    with SessionLocal() as db:
+        return personal_brief.summary(db, user_id, market_now())
+
+
+def generate_daily_personal() -> None:
+    """Local 08:30 archive. A second invocation must not revise the first snapshot."""
+    now = market_now()
+    if not settings.light_mode or research_pools.session_state(now) != "before_close":
+        return
+    with SessionLocal() as db:
+        users = research_pools.active_users(db)
+    for uid in users:
+        try:
+            with SessionLocal.begin() as db:
+                key = personal_brief.scheduled_id(uid, now.date())
+                if db.get(MorningBrief, key) or not db.get(User, uid, with_for_update=True):
+                    continue
+                digest = personal_brief.summary(db, uid, now)
+                if not digest["items"]:
+                    continue
+                insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+                db.execute(insert(MorningBrief).values(
+                    id=key, user_id=uid, trade_date=now.date(), status="ready",
+                    generated_at=now.astimezone(UTC), model="local",
+                    title=f"个人早报 · {now.date()}",
+                    source_note="本地模拟持仓与自选 · 行情、财务、资金流和新闻截至生成时可见",
+                    content=personal_brief.render(digest),
+                    data_pack_json=dump_envelope({"engine": "local", "pack": digest, "agentTrace": []}),
+                ).on_conflict_do_nothing(index_elements=["id"]))
+        except Exception as exc:
+            logger.warning("个人早报生成失败：%s", type(exc).__name__)
+
+
 def generate_daily_global() -> None:
     """调度器入口：每日生成全局早报（user_id=None）。"""
     try:
-        if settings.light_mode and not settings.light_ai_enabled:
-            pack = build_data_pack(None)
+        if settings.light_mode and research_pools.session_state(market_now()) == "holiday":
+            return
+        if settings.light_mode and (
+            not settings.light_brief_ai_enabled
+            or rate_limit.ai_cost_gate("light-public", "scheduled-brief", quota=1)
+        ):
+            pack = build_data_pack(None, local_only=True)
             _persist(uuid.uuid4().hex, None, market_today(), pack,
-                     render_data_pack_text(pack), "ready", engine="local")
+                     render_data_pack_text(pack, for_model=False), "ready", engine="local")
         else:
             generate(None)
         logger.info("每日全局盘前早报已生成")

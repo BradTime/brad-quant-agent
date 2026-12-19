@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -6,9 +6,20 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings, settings
 from app.core.tz import MARKET_TZ
-from app.models.market import DailyBar, ForwardScreen, Instrument
+from app.models.market import (
+    AdjustFactor,
+    DailyBar,
+    ForwardScreen,
+    Instrument,
+    InstrumentStatusHistory,
+    InstrumentSuspensionDaily,
+)
+from app.models.research import ResearchPoolDay
+from app.models.trading import SimPosition
+from app.models.user import User
+from app.models.watchlist import WatchlistItem
 from app.services import forward_review as review
-from app.services import ingest, market
+from app.services import ingest, market, research_pools
 
 DAY = date(2026, 12, 11)
 NEXT = date(2026, 12, 14)
@@ -17,17 +28,20 @@ NEXT = date(2026, 12, 14)
 @pytest.fixture
 def store(monkeypatch):
     engine = create_engine("sqlite://")
-    for model in (Instrument, DailyBar, ForwardScreen):
+    for model in (User, Instrument, DailyBar, ForwardScreen, ResearchPoolDay, WatchlistItem,
+                  SimPosition, InstrumentSuspensionDaily, InstrumentStatusHistory, AdjustFactor):
         model.__table__.create(engine)
     factory = sessionmaker(engine)
     monkeypatch.setattr(settings, "light_mode", True)
+    monkeypatch.setattr(settings, "light_market_enabled", True)
     monkeypatch.setattr(settings, "light_ai_enabled", False)
     monkeypatch.setattr(settings, "eod_mode", True)
     monkeypatch.setattr(market, "SessionLocal", factory)
     monkeypatch.setattr(review, "SessionLocal", factory)
     monkeypatch.setattr(review, "market_now", lambda: datetime(2026, 12, 11, 21, tzinfo=MARKET_TZ))
     monkeypatch.setattr(market, "_now", review.market_now)
-    monkeypatch.setattr(ingest, "watchlist_codes", lambda: ["600001.SH"])
+    with factory.begin() as db:
+        db.add(WatchlistItem(id=1, user_id="alice", code="600001.SH"))
     yield factory
     engine.dispose()
 
@@ -50,6 +64,7 @@ def seed(store, days, number=6):
                         volume=100,
                         amount=1050,
                         source="baostock",
+                        fetched_at=datetime.combine(d, time(9), UTC),
                     )
                 )
 
@@ -58,13 +73,21 @@ def test_modes():
     s = Settings(_env_file=None, light_mode=True, prediction_ops_enabled=True)
     assert s.eod_mode and not s.enable_realtime_fetch
     assert not s.enable_evolution_scheduler and not s.prediction_ops_enabled
-    assert not s.light_ai_enabled and not s.llmquant_enabled
+    assert not s.light_ai_enabled and not s.light_panel_ai_enabled and not s.llmquant_enabled
+
+
+def freeze_market(store, day):
+    with store.begin() as db:
+        members = {code: {} for code in db.scalars(select(Instrument.code))}
+        research_pools.freeze(db, "market", None, day, review.market_now(), members, "baostock")
 
 
 def test_windows_do_not_delete_old_rows(store):
     seed(store, market.recent_sessions(DAY, 130), 2)
     assert len(market.get_kline("600000.SH", count=500)["bars"]) == 5
-    assert len(market.get_kline("600001.SH", count=500)["bars"]) == 120
+    assert len(market.get_kline("600001.SH", count=500, user_id="alice")["bars"]) == 120
+    assert len(market.get_kline("600001.SH", count=500, user_id="bob")["bars"]) == 5
+    assert len(market.get_kline("600001.SH", count=500)["bars"]) == 5
     with store() as db:
         assert len(list(db.scalars(select(DailyBar)))) == 260
 
@@ -72,6 +95,7 @@ def test_windows_do_not_delete_old_rows(store):
 def test_screen_freezes_before_target_and_settles_once(store, monkeypatch):
     assert review.run_daily()["status"] == "insufficient_data"
     seed(store, market.recent_sessions(DAY, 5))
+    freeze_market(store, DAY)
     monkeypatch.setattr(review, "ai_panel", lambda _: pytest.fail("paid call"))
     first = review.run_daily()
     assert first["status"] == "created"
@@ -81,6 +105,7 @@ def test_screen_freezes_before_target_and_settles_once(store, monkeypatch):
     assert report["pending"] == 1 and not report["ai"]["samples"]
     seed(store, [NEXT + timedelta(days=1)])
     monkeypatch.setattr(review, "market_now", lambda: datetime(2026, 12, 15, 21, tzinfo=MARKET_TZ))
+    freeze_market(store, date(2026, 12, 15))
     review.run_daily()
     assert review.report()["pending"] == 1
     seed(store, [NEXT])
@@ -98,7 +123,10 @@ def test_partial_market_and_intraday_do_not_publish(store, monkeypatch):
     seed(store, market.recent_sessions(DAY, 5))
     with store.begin() as db:
         db.add(Instrument(code="600008.SH", exchange="SH"))
-    assert review.run_daily()["status"] == "insufficient_data"
+    freeze_market(store, DAY)
+    insufficient = review.run_daily()
+    assert insufficient["status"] == "insufficient_data"
+    assert insufficient["coverage"] == pytest.approx(6 / 7)
     monkeypatch.setattr(review, "market_now", lambda: datetime(2026, 12, 11, 14, tzinfo=MARKET_TZ))
     assert review.run_daily()["status"] == "closed_window"
     assert review.report()["latest"] is None
@@ -114,12 +142,11 @@ def test_performance():
 
 def test_watchlist_fallback_fills_only_gaps(store, monkeypatch):
     from app.models.ingestion import IngestionRun, TushareBootstrapDailyManifest
-    from app.models.market import InstrumentSuspensionDaily
     from app.providers.base import BarDTO
     from app.providers.eod import HistoryLoginError
     from app.services import eod
 
-    for table in (IngestionRun, TushareBootstrapDailyManifest, InstrumentSuspensionDaily):
+    for table in (IngestionRun, TushareBootstrapDailyManifest):
         table.__table__.create(store.kw["bind"])
     monkeypatch.setattr(eod, "SessionLocal", store)
     monkeypatch.setattr(ingest, "SessionLocal", store)

@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
 import { ChevronDown, ChevronUp, Pencil, Star, X } from 'lucide-react';
+import { researchKeys } from '@/lib/api/personal-research';
 import { watchlistApi, type WatchlistItemView } from '@/lib/api/watchlist';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { cn } from '@/lib/utils';
@@ -54,6 +55,8 @@ export function WatchlistPanel() {
   const invalidate = () => {
     queryClient.invalidateQueries({ queryKey: watchlistQueryKeys.all(userId) });
     queryClient.invalidateQueries({ queryKey: watchlistQueryKeys.groups(userId) });
+    queryClient.invalidateQueries({ queryKey: researchKeys.all(userId) });
+    queryClient.invalidateQueries({ queryKey: ['market', 'kline'] });
   };
 
   const remove = useMutation({
@@ -154,6 +157,9 @@ export function WatchlistPanel() {
                         <div className="font-mono text-[10px] text-muted-foreground">{it.code}</div>
                       </div>
                       <div className="text-right">
+                        {it.tradeDate && <div className="text-[10px] text-muted-foreground">
+                          {it.stale ? '旧价 ' : ''}{it.tradeDate}
+                        </div>}
                         <div className={cn('tnum text-sm font-semibold', changeClass(it.change))}>
                           {it.price != null ? it.price.toFixed(2) : '—'}
                         </div>

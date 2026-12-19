@@ -147,10 +147,15 @@ class Settings(BaseSettings):
     index_codes: str = "000001.SH,399001.SZ,399006.SZ"
     # 免费实时源限流/卡顿时的硬超时（秒）：超时即降级为空，避免请求/任务无限挂起。
     realtime_fetch_timeout_seconds: int = 20
-    # CI / 离线环境可关闭所有按需实时抓取，仅读缓存与落库数据。
     light_mode: bool = False
     light_ai_enabled: bool = False
+    light_brief_ai_enabled: bool = False
+    light_panel_ai_enabled: bool = False
+    light_research_codes: str = ""
+    light_expanded_codes: str = ""
+    light_market_enabled: bool = False
     eod_mode: bool = False
+    # CI / 离线环境可关闭所有按需实时抓取，仅读缓存与落库数据。
     enable_realtime_fetch: bool = True
 
     # 盘前早报（Phase 2）：每日定时生成全局早报

@@ -44,6 +44,7 @@ from app.models.job import BacktestJob
 from app.models.market import (
     AdjustFactor,
     DailyBar,
+    ForwardScreen,
     Instrument,
     InstrumentIndustryMembershipHistory,
     InstrumentIndustryVintage,
@@ -60,7 +61,12 @@ from app.models.prediction import (
     RegimeSnapshot,
 )
 from app.models.prediction_ops import PredictionOpsJob
-from app.models.research import ResearchReport
+from app.models.research import (
+    LightPanelReview,
+    PersonalObservation,
+    ResearchPoolDay,
+    ResearchReport,
+)
 from app.models.room import (
     DecisionNotification,
     DecisionOverride,
@@ -133,6 +139,10 @@ __all__ = [
     "EvolutionProgram",
     "EvolutionSignalCommitment",
     "EvolutionTransition",
+    "ForwardScreen",
+    "LightPanelReview",
+    "PersonalObservation",
+    "ResearchPoolDay",
     "ResearchReport",
     "DecisionNotification",
     "DecisionOverride",

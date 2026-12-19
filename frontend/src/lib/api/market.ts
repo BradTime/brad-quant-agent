@@ -48,8 +48,8 @@ export interface KlineData {
 
 export interface KlineResponse {
   bars: KlineData[];
-  dataQuality: 'full' | 'missing' | 'invalid_ohlc';
-  meta?: PanelMeta;
+  dataQuality: 'full' | 'partial' | 'missing' | 'invalid_ohlc';
+  meta?: PanelMeta & { window?: number; consecutive?: number; tradeDate?: string };
 }
 
 export interface PanelMeta {
@@ -154,11 +154,16 @@ type ReviewMetrics = {
 type ForwardReview = { enabled: false } | {
   enabled: true;
   aiEnabled: boolean;
+  marketEnabled: boolean;
   pending: number;
   settled: number;
   rule: ReviewMetrics;
   ai: ReviewMetrics;
-  latest: { signalDate: string; targetDate: string; rule: string[]; ai: string[]; coverage: number } | null;
+  latest: {
+    signalDate: string; targetDate: string; rule: string[]; ai: string[]; coverage: number;
+    poolVersion: string | null;
+    aiStatus: 'disabled' | 'failed' | 'abstained' | 'budget_blocked' | 'selected' | null;
+  } | null;
 };
 
 export const marketApi = {

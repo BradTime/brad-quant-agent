@@ -8,6 +8,8 @@ export interface WatchlistItemView {
   price: number | null;
   change: number | null;
   changePercent: number | null;
+  tradeDate?: string | null;
+  stale?: boolean;
   createdAt: string | null;
 }
 

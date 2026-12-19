@@ -647,10 +647,12 @@ def _store_daily(code: str, bars: list, source: str, *, insert_only: bool = Fals
         )
     with SessionLocal() as session:
         if insert_only:
-            stmt = pg_insert(DailyBar).values(rows).on_conflict_do_nothing()
-            session.execute(stmt)
+            if not rows:
+                return 0
+            stmt = pg_insert(DailyBar).values(rows).on_conflict_do_nothing().returning(DailyBar.code)
+            inserted = len(session.scalars(stmt).all())
             session.commit()
-            return len(rows)
+            return inserted
         n = _upsert(
             session,
             DailyBar,

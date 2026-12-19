@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Newspaper,
   Sparkles,
@@ -14,6 +15,10 @@ import {
 import { RequireAuth } from '@/components/auth/require-auth';
 import { Markdown } from '@/components/ai/markdown';
 import { BriefInsights } from '@/components/ai/brief-insights';
+import { PersonalBriefView } from '@/components/research/personal-brief';
+import { Notice } from '@/components/research/facts';
+import { researchApi, researchKeys } from '@/lib/api/personal-research';
+import { useAuthStore } from '@/stores/useAuthStore';
 import {
   getLatestBrief,
   getGlobalLatestBrief,
@@ -26,12 +31,13 @@ import {
 } from '@/lib/api/brief';
 import { useRafBatchedString } from '@/hooks/useRafBatchedString';
 import { cn } from '@/lib/utils';
-import { marketDateKey } from '@/lib/constants/market-tz';
+import { MARKET_TZ, marketDateKey } from '@/lib/constants/market-tz';
 
 function fmtTime(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
   return d.toLocaleString('zh-CN', {
+    timeZone: MARKET_TZ,
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
@@ -48,6 +54,17 @@ function isBriefStale(meta: Brief): boolean {
 }
 
 function BriefView() {
+  const userId = useAuthStore(s => s.user?.id);
+  const [archive, setArchive] = useState(false);
+  const personal = useQuery({
+    queryKey: researchKeys.brief(userId),
+    queryFn: researchApi.brief,
+    enabled: Boolean(userId),
+    retry: false,
+    refetchInterval: 300000,
+  });
+  const light = personal.data?.enabled;
+  const showPersonal = light && !archive;
   const [content, setContent] = useState('');
   const [meta, setMeta] = useState<Brief | null>(null);
   const [history, setHistory] = useState<BriefSummary[]>([]);
@@ -122,6 +139,7 @@ function BriefView() {
       if (b) {
         setContent(b.content);
         setMeta(b);
+        setArchive(true);
       }
     } catch {
       /* ignore */
@@ -136,12 +154,21 @@ function BriefView() {
           <Newspaper className="h-5 w-5" />
         </span>
         <div className="mr-auto">
-          <h1 className="font-display text-2xl tracking-tight">AI 盘前早报</h1>
+          <h1 className="font-display text-2xl tracking-tight">{light ? '盘前早报' : 'AI 盘前早报'}</h1>
           <p className="text-sm text-muted-foreground">
-            基于已落库公开数据（指数 / 自选股 / 资金流 / 龙虎榜 / 新闻）由 AI 合成的条件式研究计划
+            {showPersonal ? '先看模拟持仓风险，再核对自选异动和事件。' : '基于已落库公开数据（指数 / 自选股 / 资金流 / 龙虎榜 / 新闻）由 AI 合成的条件式研究计划'}
           </p>
         </div>
-        <button
+        {light && (
+          <div role="group" aria-label="早报范围" className="flex gap-1 rounded-lg bg-muted p-1 text-sm">
+            {['个人早报', '历史与 AI 早报'].map((title, index) => (
+              <button key={title} type="button" disabled={generating} aria-pressed={archive === Boolean(index)}
+                className={cn('rounded-md px-3 py-1.5', archive === Boolean(index) && 'bg-card font-medium shadow-sm')}
+                onClick={() => setArchive(Boolean(index))}>{title}</button>
+            ))}
+          </div>
+        )}
+        {!showPersonal && !personal.isLoading && <button
           onClick={generate}
           disabled={generating}
           className={cn(
@@ -155,17 +182,27 @@ function BriefView() {
             </>
           ) : (
             <>
-              <Sparkles className="h-4 w-4" /> 生成今日早报
+              <Sparkles className="h-4 w-4" /> {light ? '生成 AI 早报（可能计费）' : '生成今日早报'}
             </>
           )}
-        </button>
+        </button>}
       </div>
 
+      {(personal.isPaused || personal.isError) && (
+        <Notice>个人摘要暂时无法更新。{personal.data?.enabled ? '下方为上次读取的本地数据。' : '仍可查阅已归档的早报。'}</Notice>
+      )}
+      {showPersonal && personal.data?.enabled ? (
+        <PersonalBriefView data={personal.data} refreshing={personal.isFetching}
+          onRefresh={() => personal.refetch()} onArchive={openBrief} />
+      ) : (
       <div className="grid min-w-0 gap-5 lg:grid-cols-[1fr_300px]">
         {/* 正文 — 移动端优先展示 */}
         <div className="order-1 min-w-0 min-h-[60vh] overflow-x-auto rounded-2xl border border-border bg-card p-5 break-words lg:p-7">
           {meta && (
             <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border pb-3">
+              <span className="rounded-md bg-muted px-2 py-1 text-xs">
+                {meta.userId ? '个人' : '公共摘要'} · {meta.engine === 'local' ? '本地数据' : 'AI 合成'}
+              </span>
               <h2 className="font-display text-lg tracking-tight">{meta.title}</h2>
               {isBriefStale(meta) && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400">
@@ -175,7 +212,7 @@ function BriefView() {
               )}
               <span className="text-xs text-muted-foreground">
                 生成于 {fmtTime(meta.generatedAt)} · {meta.model}
-                {meta.tradeDate ? ` · 交易日 ${meta.tradeDate}` : ''}
+                {meta.tradeDate ? ` · 报告日期 ${meta.tradeDate}` : ''}
               </span>
             </div>
           )}
@@ -311,15 +348,16 @@ function BriefView() {
             免费数据存在延迟与覆盖缺口（隔夜外盘 / 宏观政策暂未接入）。早报为条件式研究计划，不构成投资建议。
           </p>
         </aside>
-      </div>
+      </div>)}
     </div>
   );
 }
 
 export default function BriefPage() {
+  const userId = useAuthStore(s => s.user?.id);
   return (
     <RequireAuth>
-      <BriefView />
+      <BriefView key={userId} />
     </RequireAuth>
   );
 }

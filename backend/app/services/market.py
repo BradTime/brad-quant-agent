@@ -361,7 +361,7 @@ def get_quotes_by_codes(codes: list[str]) -> list[dict]:
     return out
 
 
-def _last_close_quote(code: str) -> dict | None:
+def _last_close_quote(code: str, *, window: int = 5) -> dict | None:
     """Fallback when realtime is unavailable: synthesize a quote from the last two
     daily bars in Postgres (marked ``stale``). Keeps the detail page usable when
     the free realtime snapshot source is rate-limited/down."""
@@ -372,9 +372,10 @@ def _last_close_quote(code: str) -> dict | None:
                 select(DailyBar)
                 .where(DailyBar.code == canonical, DailyBar.source != "ci_fixture")
                 .where(DailyBar.trade_date <= _closed_through() if settings.eod_mode else True)
-                .where(DailyBar.trade_date >= recent_sessions(_closed_through(), 5)[0] if settings.light_mode else True)
+                .where(DailyBar.trade_date.in_(recent_sessions(_closed_through(), window))
+                       if settings.light_mode else True)
                 .order_by(DailyBar.trade_date.desc())
-                .limit(2)
+                .limit(window if settings.light_mode else 2)
             )
             .scalars()
             .all()
@@ -382,13 +383,26 @@ def _last_close_quote(code: str) -> dict | None:
         name_row = session.execute(
             select(Instrument.name).where(Instrument.code == canonical)
         ).scalar_one_or_none()
+    if settings.light_mode:
+        from app.services.research_quality import bar_issue
+
+        now = _now()
+        rows = [r for r in rows if not bar_issue(r, now)][:2]
     return _close_dict(canonical, name_row, rows)
 
 
-def _close_dict(canonical, name_row, rows):
+def _close_dict(canonical, name_row, rows, *, aligned=False):
     if not rows:
         return None
     last = rows[0]
+    if settings.light_mode:
+        from app.services.research_quality import bar_issue
+
+        now = _now()
+        if bar_issue(last, now):
+            return None
+        if len(rows) > 1 and bar_issue(rows[1], now):
+            rows = rows[:1]
     try:
         checked = validate_ohlc(
             open_value=last.open,
@@ -404,7 +418,11 @@ def _close_dict(canonical, name_row, rows):
         _warn_invalid_bar("拒绝非法最近收盘行情", exc)
         return None
     prev_close = None
-    if len(rows) > 1:
+    if len(rows) > 1 and (
+        not settings.eod_mode
+        or aligned
+        or recent_sessions(last.trade_date, 2) == [rows[1].trade_date, last.trade_date]
+    ):
         try:
             prev_close = validate_previous_close(
                 rows[1].close,
@@ -442,7 +460,10 @@ def _close_dict(canonical, name_row, rows):
     }
 
 
-def get_quote(code: str) -> dict | None:
+def get_quote(code: str, *, user_id: str | None = None) -> dict | None:
+    if settings.light_mode:
+        canonical = _canonical(code)
+        return _last_close_quote(canonical, window=daily_window(canonical, user_id))
     found = get_quotes_by_codes([code])
     if found:
         return found[0]
@@ -662,22 +683,66 @@ def recent_sessions(end: date, count: int) -> list[date]:
     return [d.date() for d in calendar.sessions[max(0, pos+1-count):pos+1]]
 
 
-def daily_window(code: str) -> int:
-    from app.services import ingest
+def daily_window(code: str, user_id: str | None = None) -> int:
+    from app.services.research_pools import CORE_WINDOW, MARKET_WINDOW, core_members
 
-    return 120 if code in ingest.watchlist_codes() else 5
+    if user_id:
+        with SessionLocal() as db:
+            if code in core_members(db, user_id):
+                return CORE_WINDOW
+    return MARKET_WINDOW
 
 
-def get_kline(symbol: str, period: str = "day", count: int = 100) -> dict:
+def get_kline(
+    symbol: str, period: str = "day", count: int = 100, *, user_id: str | None = None
+) -> dict:
     canonical = symbol if "." in symbol else symbols.to_canonical(symbol)
     with SessionLocal() as session:
         if period == "day":
-            lower = recent_sessions(_closed_through(), daily_window(canonical))[0] if settings.light_mode else None
+            if settings.light_mode:
+                from app.services.research_pools import close_day
+                from app.services.research_quality import bar_issue
+
+                now = _now()
+                days = recent_sessions(close_day(now), daily_window(canonical, user_id))
+                rows = session.scalars(
+                    select(DailyBar).where(
+                        DailyBar.code == canonical, DailyBar.trade_date.in_(days),
+                        DailyBar.source != "ci_fixture",
+                    ).order_by(DailyBar.trade_date)
+                ).all()
+                valid = [r for r in rows if not bar_issue(r, now)]
+                chosen = valid[-count:] if count > 0 else []
+                consecutive = 0
+                for row, day in zip(reversed(chosen), reversed(days), strict=False):
+                    if row.trade_date != day:
+                        break
+                    consecutive += 1
+                meta = _panel_meta(
+                    as_of=_max_fetched_at(chosen),
+                    source=" / ".join(sorted({r.source for r in chosen})) or None,
+                    row_count=len(chosen),
+                )
+                quality = "full" if chosen else "missing"
+                if chosen and consecutive < min(count, len(days)):
+                    quality = "partial"
+                if len(valid) != len(rows):
+                    quality = "invalid_ohlc"
+                return {
+                    "bars": [
+                        {"time": r.trade_date.isoformat(), "open": float(r.open),
+                         "high": float(r.high), "low": float(r.low), "close": float(r.close),
+                         "volume": r.volume}
+                        for r in chosen
+                    ],
+                    "dataQuality": quality,
+                    "meta": {**meta, "window": len(days), "consecutive": consecutive,
+                             "tradeDate": days[-1].isoformat()},
+                }
             stmt = (
                 select(DailyBar)
                 .where(DailyBar.code == canonical, DailyBar.source != "ci_fixture")
                 .where(DailyBar.trade_date <= _closed_through() if settings.eod_mode else True)
-                .where(DailyBar.trade_date >= lower if lower else True)
                 .order_by(DailyBar.trade_date.desc())
             )
             return _collect_valid_kline_rows(
@@ -753,7 +818,10 @@ def get_capital_flow(
         conditions = [CapitalFlowVintage.code == canonical]
         if settings.light_mode and as_of is None:
             dates = recent_sessions(_closed_through(), 20)
-            conditions.append(CapitalFlowVintage.trade_date.between(dates[0], dates[-1]))
+            conditions.extend([
+                CapitalFlowVintage.trade_date.in_(dates),
+                CapitalFlowVintage.available_at <= _as_utc(_now()),
+            ])
             limit = min(limit, 20)
         if as_of is not None:
             conditions.append(
@@ -839,7 +907,7 @@ def get_financials(
         filters = [FinancialSummary.code == canonical]
         if settings.light_mode and as_of is None:
             limit = min(limit, 8)
-            filters.append(FinancialSummary.available_at <= _now())
+            filters.append(FinancialSummary.available_at <= _as_utc(_now()))
         if as_of is not None:
             filters.append(FinancialSummary.available_at <= _as_utc(as_of))
         ranked = (
@@ -953,6 +1021,7 @@ def get_news(code: str, limit: int = 20) -> dict:
                 _as_shanghai(_now()).replace(tzinfo=None) - timedelta(days=30),
                 _as_shanghai(_now()).replace(tzinfo=None),
             ) if settings.light_mode else True)
+            .where(NewsItem.fetched_at <= _as_utc(_now()) if settings.light_mode else True)
             .order_by(NewsItem.published_at.desc().nullslast())
             .limit(limit)
         )
@@ -989,6 +1058,13 @@ def get_news(code: str, limit: int = 20) -> dict:
 def get_stock_profile(code: str) -> dict:
     """个股概览（行业/板块、上市日期、市值等）。实时取，免费源拿不到时返回 {}。"""
     canonical = _canonical(code)
+    if settings.light_mode:
+        with SessionLocal() as session:
+            item = session.get(Instrument, canonical)
+            if not item:
+                return {}
+            return {"code": canonical, "name": item.name, "source": item.source,
+                    "listDate": item.list_date.isoformat() if item.list_date else None}
     for provider in get_providers_for("profile"):
         try:
             profile = provider.get_stock_profile(canonical)
@@ -1092,7 +1168,7 @@ def screen_stocks(
     }
 
 
-def refresh_stock(code: str, daily_days: int = 400) -> dict:
+def refresh_stock(code: str, daily_days: int = 400, *, user_id: str | None = None) -> dict:
     """按需回填单只股票，并复用完整 ingestion run/锁协议。"""
     from datetime import date, timedelta
 
@@ -1104,7 +1180,7 @@ def refresh_stock(code: str, daily_days: int = 400) -> dict:
     if settings.light_mode:
         from app.services.eod import fill_recent
 
-        window = daily_window(canonical)
+        window = daily_window(canonical, user_id)
         start = recent_sessions(end, window)[0]
         recent = fill_recent([canonical], end, window)
     stats = ingest.backfill_codes(
@@ -1165,7 +1241,7 @@ def freshness_snapshot() -> dict:
     last_ingestion = None
     try:
         with SessionLocal() as session:
-            if inspect(session.get_bind()).has_table(IngestionRun.__tablename__):
+            if not settings.light_mode and inspect(session.get_bind()).has_table(IngestionRun.__tablename__):
                 row = session.execute(
                     select(IngestionRun).order_by(IngestionRun.started_at.desc()).limit(1)
                 ).scalar_one_or_none()
@@ -1224,16 +1300,6 @@ def _read_closes(indices: bool, cutoff: date, minute: int) -> list[QuoteDTO]:
 
     prior = aliased(DailyBar)
     lower = recent_sessions(cutoff, 5)[0] if settings.light_mode else None
-    previous = (
-        select(prior.close)
-        .where(prior.code == DailyBar.code, prior.trade_date < DailyBar.trade_date)
-        .where(prior.source != "ci_fixture")
-        .where(prior.trade_date >= lower if lower else True)
-        .order_by(prior.trade_date.desc())
-        .limit(1)
-        .correlate(DailyBar)
-        .scalar_subquery()
-    )
     scope = (
         DailyBar.code.in_(settings.index_code_list)
         if indices else Instrument.security_type == "stock"
@@ -1246,17 +1312,26 @@ def _read_closes(indices: bool, cutoff: date, minute: int) -> list[QuoteDTO]:
         .correlate(None)
         .scalar_subquery()
     )
-    stmt = (
-        select(DailyBar, Instrument.name, previous)
-        .outerjoin(Instrument, Instrument.code == DailyBar.code)
-        .where(scope, DailyBar.source != "ci_fixture", DailyBar.trade_date == latest)
-        .order_by(DailyBar.code)
-    )
     result = []
     with SessionLocal() as session:
+        day = session.scalar(select(latest))
+        if day is None:
+            return []
+        sessions = recent_sessions(day, 2)
+        if not sessions or sessions[-1] != day:
+            return []
+        prior_day = sessions[0] if len(sessions) == 2 else None
+        stmt = (
+            select(DailyBar, Instrument.name, prior)
+            .outerjoin(Instrument, Instrument.code == DailyBar.code)
+            .outerjoin(prior, (prior.code == DailyBar.code) & (prior.trade_date == prior_day)
+                       & (prior.source != "ci_fixture"))
+            .where(scope, DailyBar.source != "ci_fixture", DailyBar.trade_date == day)
+            .order_by(DailyBar.code)
+        )
         for bar, name, prev in session.execute(stmt):
-            rows = [bar] if prev is None else [bar, DailyBar(close=prev)]
-            item = _close_dict(bar.code, name, rows)
+            rows = [bar] if prev is None else [bar, prev]
+            item = _close_dict(bar.code, name, rows, aligned=True)
             if item:
                 result.append(QuoteDTO(
                     code=bar.code, name=item["name"], price=item["price"],

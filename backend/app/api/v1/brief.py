@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.core.cors import apply_cors_headers
 from app.core.response import success
 from app.models.user import User
@@ -26,6 +27,15 @@ router = APIRouter()
 @router.get("/latest")
 def latest(user: User = Depends(get_current_user)) -> dict:
     return success(brief.get_latest(str(user.id)))
+
+
+@router.get("/personal")
+def personal(response: Response, user: User = Depends(get_current_user)) -> dict:
+    """On-demand local facts, distinct from a scheduled archive or a manual AI run."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if not settings.light_mode:
+        return success({"enabled": False})
+    return success(brief.personal_summary(str(user.id)))
 
 
 @router.get("/global/latest")

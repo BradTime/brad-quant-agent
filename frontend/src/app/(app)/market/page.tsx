@@ -11,6 +11,9 @@ import { WatchlistPanel } from '@/components/market/watchlist-panel';
 import { QuotesTable } from '@/components/market/quotes-table';
 import { ScreenerPanel } from '@/components/market/screener-panel';
 import { SourceNote } from '@/components/market/source-note';
+import { PoolQualityPanel } from '@/components/research/pool-quality';
+import { LightPanel } from '@/components/research/light-panel';
+import { PersonalReviewPanel } from '@/components/research/personal-review';
 import { dashboardApi } from '@/lib/api/dashboard';
 import { marketApi } from '@/lib/api/market';
 import { ageQuote, formatQuoteFreshness } from '@/lib/api/quote-selection';
@@ -20,6 +23,14 @@ import type { MarketOverview } from '@/types/dashboard';
 import { cn } from '@/lib/utils';
 
 type Tab = 'all' | 'screener';
+
+const aiStatus = {
+  disabled: '未开启自动调用',
+  failed: '评议调用失败',
+  abstained: '已评议，无共识标的',
+  budget_blocked: '已达调用预算',
+  selected: '已评议',
+};
 
 function changeClass(value: number | null): string {
   if (value === null || value === 0) return 'text-muted-foreground';
@@ -80,7 +91,7 @@ export default function MarketPage() {
   } = useQuery({
     queryKey: ['market', 'quotes', page, pageSize, sortBy],
     queryFn: () => marketApi.getQuotes(page, pageSize, sortBy, 'desc'),
-    refetchInterval: 6000,
+    refetchInterval: review?.enabled ? 300000 : 6000,
     enabled: tab === 'all',
   });
 
@@ -106,7 +117,9 @@ export default function MarketPage() {
       <div className="container mx-auto space-y-5 p-4 lg:p-6">
         <div>
           <h1 className="font-display text-3xl tracking-tight">看盘工作台</h1>
-          <p className="mt-1 text-sm text-muted-foreground">指数 · 自选 · 全市场行情 · 条件选股 — 点任意个股进入详情</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {review?.enabled ? '盘后研究 · 持仓与自选 · 数据质量 · 次日复盘' : '指数 · 自选 · 全市场行情 · 条件选股 — 点任意个股进入详情'}
+          </p>
         </div>
 
         {/* 指数概览 */}
@@ -160,18 +173,21 @@ export default function MarketPage() {
           )}
         </div>
 
-        <SearchBox />
+        <div id="stock-search"><SearchBox /></div>
+        <PoolQualityPanel />
+        <PersonalReviewPanel />
+        <LightPanel />
 
-        {review?.enabled && (
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-base">盘后观察与次日复盘</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3 text-sm">
+        {review?.enabled && (review.marketEnabled || review.latest) && (
+          <details className="rounded-lg border bg-card p-4">
+            <summary className="cursor-pointer text-sm font-medium">
+              公共市场观察 · 独立统计{!review.marketEnabled ? '（仅历史）' : ''}
+            </summary>
+            <div className="mt-3 space-y-3 text-sm">
               {review.latest ? (
-                <p>{review.latest.signalDate} 筛选 · {review.latest.targetDate} 验证 · 已验证 {review.settled} 期 · 待验证 {review.pending} 期</p>
+                <p>{review.latest.signalDate} 筛选 · {review.latest.targetDate} 验证 · 已验证 {review.settled} 期 · 待验证 {review.pending} 期 · 清单 {review.latest.poolVersion?.slice(0, 8) ?? '旧版'}</p>
               ) : (
-                <p className="text-muted-foreground">暂无名单。收盘后需至少 90% 的在市股票有连续五个交易日的有效行情。</p>
+                <p className="text-muted-foreground">暂无名单。需先核实市场清单，且其中至少 90% 有连续五个交易日的有效行情。</p>
               )}
               {(['rule', 'ai'] as const).map((kind) => {
                 const metrics = review[kind];
@@ -179,14 +195,15 @@ export default function MarketPage() {
                 return (
                   <div key={kind} className="border-t pt-2">
                     <span className="font-medium">{kind === 'rule' ? '规则选股' : 'AI 评议'}</span>
-                    <span className="ml-3">{review.latest?.[kind].join(' · ') || (kind === 'ai' && !review.aiEnabled ? '未开启自动调用' : '暂无入选标的')}</span>
+                    <span className="ml-3">{review.latest?.[kind].join(' · ') || (kind === 'ai' && review.latest?.aiStatus
+                      ? aiStatus[review.latest.aiStatus] : kind === 'ai' && !review.aiEnabled ? '未开启自动调用' : '暂无入选标的')}</span>
                     {metrics.samples > 0 && <p className="mt-1 text-muted-foreground">样本 {metrics.samples} · 正收益比例 {pct(metrics.hitRate)} · 累计毛收益 {pct(metrics.grossReturn)} · 最大回撤 {pct(metrics.maxDrawdown)}</p>}
                   </div>
                 );
               })}
               <p className="text-xs text-muted-foreground">按次日开盘至收盘等权统计，未计费用及滑点。数据缺失或一字板时整期暂不计入。</p>
-            </CardContent>
-          </Card>
+            </div>
+          </details>
         )}
 
         <div className="grid gap-5 lg:grid-cols-3">
@@ -215,7 +232,7 @@ export default function MarketPage() {
                         tab === 'all' ? 'bg-brand text-brand-foreground' : 'text-muted-foreground hover:bg-muted'
                       )}
                     >
-                      全市场行情
+                      {review?.enabled ? '已入库行情' : '全市场行情'}
                     </button>
                     <button
                       onClick={() => setTab('screener')}

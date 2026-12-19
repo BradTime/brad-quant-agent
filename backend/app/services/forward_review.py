@@ -8,75 +8,21 @@ from collections import Counter
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.core.ohlc import validate_ohlc
 from app.core.tz import market_now
 from app.db.session import SessionLocal
-from app.models.market import DailyBar, ForwardScreen, Instrument
-from app.providers.eod import is_stock
-from app.services import market
+from app.models.market import ForwardScreen
+from app.models.research import ResearchPoolDay
+from app.services import market, rate_limit, research_pools, research_quality
 
 logger = logging.getLogger(__name__)
 
 
-def candidates(db, day):
-    days = market.recent_sessions(day, 5)
-    listed = set(
-        c
-        for c in db.scalars(
-            select(Instrument.code).where(
-                Instrument.status == "listed", Instrument.security_type == "stock"
-            )
-        )
-        if is_stock(c)
-    )
-    if not listed:
-        return [], 0
-    prices = {}
-    for row in db.scalars(
-        select(DailyBar).where(DailyBar.trade_date.in_(days), DailyBar.source != "ci_fixture")
-    ):
-        if row.code not in listed or not row.volume or not row.amount:
-            continue
-        try:
-            validate_ohlc(
-                open_value=row.open,
-                high_value=row.high,
-                low_value=row.low,
-                close_value=row.close,
-                volume=row.volume,
-                amount=row.amount,
-                code=row.code,
-                bar_time=row.trade_date,
-            )
-        except ValueError:
-            continue
-        prices.setdefault(row.code, {})[row.trade_date] = row
-
-    pool = []
-    covered = 0
-    for code, series in prices.items():
-        if day not in series:
-            continue
-        if len(series) != 5:
-            continue
-        covered += 1
-        bars = [series[d] for d in days]
-        last = bars[-1]
-        if last.high == last.low:
-            continue
-        move = float(last.close / bars[0].close) - 1
-        risk = max(float(b.high / b.low) - 1 for b in bars)
-        liquidity = float(last.amount) / float(statistics.mean(b.amount for b in bars[:-1]))
-        pool.append(
-            dict(
-                code=code,
-                momentum=round(move, 6),
-                relativeAmount=round(liquidity, 4),
-                maxRange=round(risk, 6),
-                amount=float(last.amount),
-            )
-        )
-    return pool, covered / len(listed)
+def candidates(db, snapshot, now):
+    days = market.recent_sessions(snapshot.trade_date, 5)
+    members = research_pools.snapshot_members(snapshot)
+    items = research_quality.inspect_members(db, members, days, now, evidence=True)
+    coverage = sum(i["consecutive"] >= 5 for i in items) / len(items) if items else 0
+    return research_quality.screen_inputs(items), coverage
 
 
 def shortlist(pool):
@@ -125,33 +71,16 @@ def settle(db, today):
     ):
         picks = json.loads(screen.picks_json)
         wanted = set(picks["rule"] + picks["ai"])
-        outcomes = {}
-        for row in db.scalars(
-            select(DailyBar).where(
-                DailyBar.trade_date == screen.target_date,
-                DailyBar.code.in_(wanted),
-                DailyBar.source != "ci_fixture",
-            )
-        ):
-            if not row.volume or row.high == row.low:
-                continue
-            try:
-                checked = validate_ohlc(
-                    open_value=row.open,
-                    high_value=row.high,
-                    low_value=row.low,
-                    close_value=row.close,
-                    volume=row.volume,
-                    amount=row.amount,
-                    code=row.code,
-                    bar_time=row.trade_date,
-                )
-            except ValueError:
-                continue
-            outcomes[row.code] = float(checked.close / checked.open) - 1
+        results = research_quality.target_results(db, sorted(wanted), screen.target_date, market_now())
+        outcomes = {code: r["return"] for code, r in results.items() if r["status"] == "verified"}
         # Never replace a missing session with a later bar. Retry incomplete baskets.
         if outcomes.keys() == wanted:
             screen.outcomes_json = json.dumps(outcomes)
+
+
+def settle_due():
+    with SessionLocal.begin() as db:
+        settle(db, research_pools.close_day(market_now()))
 
 
 def run_daily():
@@ -165,17 +94,28 @@ def run_daily():
     with SessionLocal() as db:
         if db.get(ForwardScreen, day):
             return {"status": "recorded"}
-        pool, coverage = candidates(db, day)
+        snapshot = db.get(ResearchPoolDay, ("market", day))
+        if not settings.light_market_enabled or not snapshot or snapshot.source == "local":
+            return {"status": "insufficient_data", "reason": "缺少已核实的当日市场清单"}
+        pool, coverage = candidates(db, snapshot, now)
     if coverage < 0.9 or len(pool) < 5:
         return {"status": "insufficient_data", "coverage": coverage, "eligible": len(pool)}
     selected = shortlist(pool)
     ai, ballots = [], {}
+    ai_status = "disabled"
     if settings.light_ai_enabled:
         try:
-            ai, ballots = ai_panel(selected)
+            if rate_limit.ai_cost_gate("light-public", "screen", quota=1):
+                ai_status = "budget_blocked"
+            else:
+                ai, ballots = ai_panel(selected)
+                ai_status = "selected" if ai else "abstained"
         except Exception as exc:
+            ai_status = "failed"
             logger.warning("模型评议不可用 %s", type(exc).__name__)
     picks = dict(
+        poolVersion=snapshot.version,
+        aiStatus=ai_status,
         rule=[x["code"] for x in selected[:5]],
         ai=ai,
         ballots=ballots,
@@ -233,6 +173,8 @@ def report():
             targetDate=row.target_date.isoformat(),
             rule=picks["rule"],
             ai=picks["ai"],
+            aiStatus=picks.get("aiStatus"),
+            poolVersion=picks.get("poolVersion"),
             coverage=picks["coverage"],
             model=picks["model"],
             outcomes=outcome,
